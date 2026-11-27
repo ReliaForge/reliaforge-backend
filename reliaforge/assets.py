@@ -55,7 +55,7 @@ def resolve_safe_file(root: Path, relative_path: str) -> Path | None:
         if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
             return None
         return resolved
-    except OSError:
+    except (OSError, RuntimeError):
         return None
 
 

@@ -7,7 +7,7 @@ import importlib.util
 import json
 import sys
 from dataclasses import dataclass
-from importlib.metadata import entry_points
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -17,6 +17,20 @@ from reliaforge.plugins.contract import BasePlugin, PluginManifest
 
 class PluginLoadError(RuntimeError):
     """Raised when a manifest or declared entry point cannot be loaded."""
+
+
+def _resolve_entry_point_locations(entry_point: EntryPoint, module_name: str) -> tuple[Path, ...]:
+    if entry_point.dist is not None:
+        located = Path(str(entry_point.dist.locate_file(module_name.replace(".", "/"))))
+        if located.is_dir():
+            return (located.resolve(),)
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, ValueError) as exc:
+        raise PluginLoadError(f"plugin entry point package not found: {entry_point.name}") from exc
+    if spec is None or not spec.submodule_search_locations:
+        raise PluginLoadError(f"plugin entry point package not found: {entry_point.name}")
+    return tuple(Path(location).resolve() for location in spec.submodule_search_locations)
 
 
 def discover_entry_point_roots(group: str = "reliaforge.plugins") -> tuple[Path, ...]:
@@ -31,16 +45,7 @@ def discover_entry_point_roots(group: str = "reliaforge.plugins") -> tuple[Path,
             raise PluginLoadError(
                 f"plugin entry point must reference a package: {entry_point.name}"
             )
-        try:
-            spec = importlib.util.find_spec(module_name)
-        except (ImportError, ValueError) as exc:
-            raise PluginLoadError(
-                f"plugin entry point package not found: {entry_point.name}"
-            ) from exc
-        if spec is None or not spec.submodule_search_locations:
-            raise PluginLoadError(f"plugin entry point package not found: {entry_point.name}")
-        for location in spec.submodule_search_locations:
-            resolved = Path(location).resolve()
+        for resolved in _resolve_entry_point_locations(entry_point, module_name):
             if resolved not in seen:
                 seen.add(resolved)
                 roots.append(resolved)

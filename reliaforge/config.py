@@ -75,6 +75,11 @@ class AppSettings(BaseSettings):
     def _validate_proxy_auth(self) -> None:
         if self.auth_mode != "proxy":
             return
+        self._validate_proxy_secret()
+        self._validate_proxy_headers()
+        self._validate_proxy_networks()
+
+    def _validate_proxy_secret(self) -> None:
         if self.proxy_shared_secret is None:
             raise ValueError("proxy authentication requires an injected shared secret")
         secret_value = self.proxy_shared_secret.get_secret_value()
@@ -85,8 +90,16 @@ class AppSettings(BaseSettings):
             or secret_value.strip().lower() in PROXY_SECRET_PLACEHOLDERS
         ):
             raise ValueError("proxy authentication requires a strong injected shared secret")
-        if not self.proxy_identity_header.strip() or not self.proxy_secret_header.strip():
+
+    def _validate_proxy_headers(self) -> None:
+        identity_header = self.proxy_identity_header.strip()
+        secret_header = self.proxy_secret_header.strip()
+        if not identity_header or not secret_header:
             raise ValueError("proxy authentication headers must be non-empty")
+        if identity_header.lower() == secret_header.lower():
+            raise ValueError("proxy identity and secret headers must differ")
+
+    def _validate_proxy_networks(self) -> None:
         if not self.proxy_trusted_networks:
             raise ValueError("proxy authentication requires at least one trusted network")
         try:

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.routing import Match, Route
+from starlette.types import Scope
 
 from reliaforge import __version__
 from reliaforge.api.router import create_management_router
@@ -19,6 +22,18 @@ from reliaforge.config import AppSettings
 from reliaforge.plugins.loader import discover_entry_point_roots
 from reliaforge.plugins.manager import PluginManager
 from reliaforge.runtime import RuntimeState
+
+_HASHED_CONSOLE_ASSET_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.")
+
+
+class _SpaRoute(Route):
+    """SPA catch-all route that never matches /api or /api/... paths."""
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        path = str(scope.get("path", ""))
+        if path == "/api" or path.startswith("/api/"):
+            return Match.NONE, {}
+        return super().matches(scope)
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
@@ -37,6 +52,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         event_handler_timeout_seconds=runtime_settings.event_handler_timeout_seconds,
         enabled_plugins=runtime_settings.enabled_plugins,
         disabled_plugins=runtime_settings.disabled_plugins,
+        environment=runtime_settings.environment,
     )
     manager.discover()
     manager.validate()
@@ -104,6 +120,56 @@ def _console_file_response(path: Path, *, cache_control: str) -> FileResponse:
     )
 
 
+def _has_symlink_segment(root: Path, parts: tuple[str, ...]) -> bool:
+    current = root
+    for part in parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except (OSError, RuntimeError):
+            return True
+    return False
+
+
+def _serve_spa_request(
+    spa_path: str,
+    console_root: Path,
+    index_path: Path,
+    settings: AppSettings,
+) -> FileResponse:
+    if not spa_path:
+        return _console_file_response(index_path, cache_control="no-cache")
+    if "\x00" in spa_path or "\\" in spa_path or ":" in spa_path or spa_path.startswith("/"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+    trailing_slash = spa_path.endswith("/")
+    normalized_path = spa_path[:-1] if trailing_slash else spa_path
+    parts = parse_safe_relative_parts(normalized_path)
+    if parts is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+    is_assets_path = normalized_path == "assets" or normalized_path.startswith("assets/")
+    if not trailing_slash:
+        resolved = resolve_safe_file(console_root, normalized_path)
+        if resolved is not None:
+            is_hashed_asset = (
+                is_assets_path
+                and resolved != index_path
+                and _HASHED_CONSOLE_ASSET_RE.search(resolved.name) is not None
+            )
+            cache_control = (
+                "public, max-age=31536000, immutable"
+                if settings.environment == "production" and is_hashed_asset
+                else "no-cache"
+            )
+            return _console_file_response(resolved, cache_control=cache_control)
+
+    if _has_symlink_segment(console_root, parts) or is_assets_path:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    return _console_file_response(index_path, cache_control="no-cache")
+
+
 def _mount_console_spa(app: FastAPI, settings: AppSettings) -> None:
     if not settings.console_dir.strip():
         return
@@ -112,25 +178,15 @@ def _mount_console_spa(app: FastAPI, settings: AppSettings) -> None:
     if index_path is None:
         return
 
-    @app.get("/{spa_path:path}", include_in_schema=False)
-    async def serve_console_spa(spa_path: str) -> FileResponse:
-        if spa_path == "api" or spa_path.startswith("api/"):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
-        if not spa_path:
-            return _console_file_response(index_path, cache_control="no-cache")
-        parts = parse_safe_relative_parts(spa_path)
-        if parts is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
-        resolved = resolve_safe_file(console_root, spa_path)
-        if resolved is not None:
-            is_hashed_asset = spa_path.startswith("assets/") and resolved != index_path
-            cache_control = (
-                "public, max-age=31536000, immutable"
-                if settings.environment == "production" and is_hashed_asset
-                else "no-cache"
-            )
-            return _console_file_response(resolved, cache_control=cache_control)
-        candidate = console_root.joinpath(*parts)
-        if candidate.is_symlink() or spa_path.startswith("assets/"):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
-        return _console_file_response(index_path, cache_control="no-cache")
+    async def serve_console_spa(request: Request) -> FileResponse:
+        spa_path = str(request.path_params.get("spa_path", ""))
+        return _serve_spa_request(spa_path, console_root, index_path, settings)
+
+    app.router.routes.append(
+        _SpaRoute(
+            "/{spa_path:path}",
+            endpoint=serve_console_spa,
+            methods=["GET"],
+            include_in_schema=False,
+        )
+    )

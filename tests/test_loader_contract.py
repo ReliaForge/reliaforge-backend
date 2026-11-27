@@ -221,6 +221,8 @@ def test_invalid_entrypoint_class_is_isolated_as_load_error(tmp_path: Path) -> N
         "/ui/chunks/vendor.js",
         "/ui/{asset_path:path}",
         "/{action}",
+        "/{ns}/{resource}",
+        "/{env}/{ns}/{pod}",
         "/{path:path}",
     ],
 )
@@ -396,6 +398,90 @@ def test_reserved_ui_mount_is_isolated(tmp_path: Path) -> None:
 
     assert manager.get_view("reserved_ui_mount").health.details == {"reason": "reserved_route"}
     assert manager.routers() == ()
+
+
+def test_nested_root_mount_ui_is_isolated_while_scoped_mount_is_allowed(tmp_path: Path) -> None:
+    blocked_dir = scaffold_plugin("nested_ui_mount", tmp_path)
+    blocked_router = blocked_dir / "router.py"
+    source = blocked_router.read_text(encoding="utf-8")
+    source = source.replace(
+        "from fastapi import APIRouter, HTTPException, status",
+        "from fastapi import APIRouter, HTTPException, status\n"
+        "from starlette.applications import Starlette\n"
+        "from starlette.routing import Mount, Route",
+    )
+    blocked_router.write_text(
+        source.replace(
+            "    return router",
+            '    sub = Starlette(routes=[Route("/ui/nested", endpoint=lambda r: None)])\n'
+            '    router.routes.append(Mount("", app=sub))\n'
+            "    return router",
+        ),
+        encoding="utf-8",
+    )
+
+    allowed_dir = scaffold_plugin("scoped_ui_mount", tmp_path)
+    allowed_router = allowed_dir / "router.py"
+    allowed_source = allowed_router.read_text(encoding="utf-8").replace(
+        "from fastapi import APIRouter, HTTPException, status",
+        "from fastapi import APIRouter, HTTPException, status\n"
+        "from starlette.applications import Starlette\n"
+        "from starlette.routing import Mount, Route",
+    )
+    allowed_router.write_text(
+        allowed_source.replace(
+            "    return router",
+            '    sub = Starlette(routes=[Route("/ui", endpoint=lambda r: None)])\n'
+            '    router.routes.append(Mount("/admin", app=sub))\n'
+            "    return router",
+        ),
+        encoding="utf-8",
+    )
+
+    manager = PluginManager((tmp_path,), 1.0, 1.0)
+    manager.discover()
+    manager.validate()
+
+    assert manager.get_view("nested_ui_mount").health.details == {"reason": "reserved_route"}
+    assert manager.get_view("scoped_ui_mount").state == "validated"
+
+
+def test_entry_point_discovery_prefers_dist_locate_file_without_importing_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package_root = tmp_path / "dist_pkg"
+    plugins_root = package_root / "plugins"
+    plugins_root.mkdir(parents=True)
+    parent_marker = tmp_path / "parent-imported.marker"
+    (package_root / "__init__.py").write_text(
+        f"from pathlib import Path\nPath({str(parent_marker)!r}).touch()\n",
+        encoding="utf-8",
+    )
+    (plugins_root / "__init__.py").write_text("", encoding="utf-8")
+    scaffold_plugin("dist_plugin", plugins_root)
+
+    class FakeDist:
+        def locate_file(self, relative: str) -> Path:
+            return tmp_path / relative
+
+    class FakeEntryPoint:
+        name = "official"
+        value = "dist_pkg.plugins"
+        dist = FakeDist()
+
+    monkeypatch.setattr(
+        "reliaforge.plugins.loader.entry_points",
+        lambda *, group: [FakeEntryPoint()] if group == "reliaforge.plugins" else [],
+    )
+    monkeypatch.setattr(
+        "importlib.util.find_spec",
+        lambda name: (_ for _ in ()).throw(AssertionError(f"unexpected find_spec({name})")),
+    )
+
+    roots = discover_entry_point_roots()
+    assert roots == (plugins_root.resolve(),)
+    assert not parent_marker.exists()
 
 
 def test_entry_point_discovery_finds_roots_without_importing_plugin_code(

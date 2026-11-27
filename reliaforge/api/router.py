@@ -47,6 +47,7 @@ def create_management_router(
     """Create the platform probes, status, catalog, lifecycle, and plugin UI routes."""
 
     resolved_settings = settings or AppSettings(
+        _env_file=None,
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
@@ -162,6 +163,7 @@ def _create_ui_router(
     @router.get(
         "/plugins/{plugin_id}/ui/{asset_path:path}",
         dependencies=[Depends(management_auth)],
+        response_class=FileResponse,
         responses={status.HTTP_404_NOT_FOUND: {"description": "Plugin or UI asset not found"}},
     )
     async def get_plugin_ui_asset(
@@ -187,7 +189,7 @@ def _create_ui_router(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="UI asset not found")
 
         cache_control = (
-            "public, max-age=31536000, immutable"
+            "private, max-age=31536000, immutable"
             if settings.environment == "production" and v == digest
             else "no-cache"
         )

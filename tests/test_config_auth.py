@@ -152,6 +152,16 @@ def test_proxy_auth_rejects_weak_secret_and_missing_trusted_network() -> None:
             proxy_shared_secret=SecretStr("a" * 32),
             proxy_trusted_networks=["0.0.0.0/0"],
         )
+    with pytest.raises(ValidationError, match="identity and secret headers must differ"):
+        AppSettings(
+            environment="production",
+            host="0.0.0.0",
+            auth_mode="proxy",
+            proxy_identity_header="X-ReliaForge-Header",
+            proxy_secret_header="x-reliaforge-header",
+            proxy_shared_secret=SecretStr("a" * 32),
+            proxy_trusted_networks=["127.0.0.0/8"],
+        )
 
 
 def test_development_management_rejects_cross_origin_writes() -> None:
@@ -179,6 +189,18 @@ def test_development_management_rejects_cross_origin_writes() -> None:
             headers={"Origin": allowed_origin, "Sec-Fetch-Site": "cross-site"},
         )
         assert cross_site.status_code == 403
+
+        dns_rebinding = client.post(
+            "/api/v1/plugins/runbook/restart",
+            headers={"Origin": "https://evil.example", "Host": "evil.example"},
+        )
+        assert dns_rebinding.status_code == 403
+
+        malformed = client.post(
+            "/api/v1/plugins/runbook/restart",
+            headers={"Origin": "http://[::1"},
+        )
+        assert malformed.status_code == 403
 
         assert (
             client.post(
@@ -443,6 +465,14 @@ def test_unified_http_methods_and_websocket_auth_in_development_and_proxy_modes(
             ):
                 pass
         assert ws_cross_site.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as ws_malformed_origin:
+            with client.websocket_connect(
+                "/api/v1/test-auth/ws",
+                headers={"Origin": "http://[::1"},
+            ):
+                pass
+        assert ws_malformed_origin.value.code == 1008
 
     with _ws_and_write_test_app(
         dev_settings, client_addr=("198.51.100.10", 50000)

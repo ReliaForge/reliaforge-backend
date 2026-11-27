@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter
+from starlette.routing import compile_path
 
 from reliaforge import __version__
 from reliaforge.api.models import (
@@ -83,6 +84,7 @@ class PluginManager:
         *,
         enabled_plugins: Iterable[str] = (),
         disabled_plugins: Iterable[str] = (),
+        environment: Literal["development", "test", "production"] = "development",
     ) -> None:
         self._plugin_roots = self._deduplicate_roots(plugin_roots)
         self._operation_timeout_seconds = operation_timeout_seconds
@@ -90,6 +92,7 @@ class PluginManager:
         self._disabled_plugins = frozenset(
             item.strip() for item in disabled_plugins if item.strip()
         )
+        self._environment = environment
         self._loader = PluginLoader()
         self._resolver = DependencyResolver()
         self._services = ServiceContainer()
@@ -99,6 +102,8 @@ class PluginManager:
         self._records: dict[str, PluginRecord] = {}
         self._startup_order: tuple[str, ...] = ()
         self._asset_hash_cache: dict[Path, tuple[int, int, str]] = {}
+        self._production_ui_assets: dict[tuple[str, str], tuple[Path, str] | None] = {}
+        self._production_frontend_views: dict[str, FrontendView] = {}
         self._operation_lock = asyncio.Lock()
         self._discovered = False
         self._validated = False
@@ -114,8 +119,13 @@ class PluginManager:
                 roots.append(root)
         return tuple(roots)
 
+    def _is_candidate_selected(self, plugin_id: str) -> bool:
+        if self._enabled_plugins and plugin_id not in self._enabled_plugins:
+            return False
+        return plugin_id not in self._disabled_plugins
+
     def discover(self) -> None:
-        """Discover all configured roots once, reject duplicate IDs, and apply filters."""
+        """Discover configured roots once, apply filters, and reject duplicate selected IDs."""
 
         if self._discovered:
             raise PluginOperationError("plugin discovery can only run once")
@@ -124,22 +134,11 @@ class PluginManager:
         for root in self._plugin_roots:
             for candidate in self._loader.discover_root(root):
                 plugin_id = candidate.manifest.id
+                if not self._is_candidate_selected(plugin_id):
+                    continue
                 if plugin_id in discovered:
                     raise PluginOperationError(f"duplicate plugin id: {plugin_id}")
                 discovered[plugin_id] = candidate
-
-        if self._enabled_plugins:
-            discovered = {
-                plugin_id: candidate
-                for plugin_id, candidate in discovered.items()
-                if plugin_id in self._enabled_plugins
-            }
-        if self._disabled_plugins:
-            discovered = {
-                plugin_id: candidate
-                for plugin_id, candidate in discovered.items()
-                if plugin_id not in self._disabled_plugins
-            }
         self._candidates = discovered
 
     def validate(self) -> None:
@@ -188,6 +187,17 @@ class PluginManager:
         self._records = records
         self._startup_order = startup_order
         self._validated = True
+        if self._environment == "production":
+            self._precompute_production_ui_assets()
+
+    def _precompute_production_ui_assets(self) -> None:
+        for plugin_id, record in self._records.items():
+            if record.manifest.frontend.ui_mode == "esm":
+                for asset_name in ("entry.js", "style.css"):
+                    self._production_ui_assets[(plugin_id, asset_name)] = (
+                        self._resolve_ui_asset_uncached(record, asset_name)
+                    )
+            self._production_frontend_views[plugin_id] = self._compute_frontend_view(record)
 
     async def start_all(self) -> None:
         """Start loaded plugins in dependency order while isolating failures."""
@@ -287,18 +297,27 @@ class PluginManager:
             return view
         except asyncio.CancelledError:
             cancelled = True
+            outcome = "cancelled"
             raise
         finally:
             if lock_acquired:
                 self._operation_lock.release()
             state_value = self._safe_state_value(plugin_id)
+            self._log_lifecycle_audit(
+                action=action.value,
+                plugin_id=plugin_id,
+                actor=actor,
+                outcome=outcome,
+                state_value=state_value,
+            )
             if not cancelled:
-                await self._record_lifecycle_audit(
+                await self._publish_lifecycle_audit(
                     action=action.value,
                     plugin_id=plugin_id,
                     actor=actor,
                     outcome=outcome,
                     state_value=state_value,
+                    deadline=deadline,
                 )
 
     async def _stop_plugin_locked(self, plugin_id: str, deadline: float) -> None:
@@ -323,7 +342,16 @@ class PluginManager:
                     raise PluginOperationError(f"plugin stop failed: {plugin_id}")
         await self._start_plugin(plugin_id, deadline)
 
-    async def _record_lifecycle_audit(
+    @staticmethod
+    def _sanitize_log_token(value: str) -> str:
+        return "".join(
+            ch.encode("unicode_escape").decode("ascii")
+            if ch == "\\" or ord(ch) < 0x20 or ord(ch) == 0x7F
+            else ch
+            for ch in value
+        )
+
+    def _log_lifecycle_audit(
         self,
         *,
         action: str,
@@ -335,24 +363,46 @@ class PluginManager:
         self._logger.info(
             "plugin lifecycle audit action=%s plugin_id=%s actor=%s outcome=%s state=%s",
             action,
-            plugin_id,
-            actor,
+            self._sanitize_log_token(plugin_id),
+            self._sanitize_log_token(actor),
             outcome,
             state_value,
         )
-        await self._events.publish(
-            PluginEvent(
-                topic=LIFECYCLE_EVENT_TOPIC,
-                plugin_id="platform",
-                payload={
-                    "actor": actor,
-                    "plugin_id": plugin_id,
-                    "action": action,
-                    "outcome": outcome,
-                    "state": state_value,
-                },
+
+    async def _publish_lifecycle_audit(
+        self,
+        *,
+        action: str,
+        plugin_id: str,
+        actor: str,
+        outcome: str,
+        state_value: str,
+        deadline: float,
+    ) -> None:
+        remaining = self._remaining_seconds(deadline)
+        if remaining <= 0:
+            return
+        try:
+            async with asyncio.timeout(remaining):
+                await self._events.publish(
+                    PluginEvent(
+                        topic=LIFECYCLE_EVENT_TOPIC,
+                        plugin_id="platform",
+                        payload={
+                            "actor": actor,
+                            "plugin_id": plugin_id,
+                            "action": action,
+                            "outcome": outcome,
+                            "state": state_value,
+                        },
+                    )
+                )
+        except TimeoutError:
+            self._logger.warning(
+                "plugin lifecycle audit publish timed out action=%s plugin_id=%s",
+                action,
+                self._sanitize_log_token(plugin_id),
             )
-        )
 
     def _safe_state_value(self, plugin_id: str) -> str:
         record = self._records.get(plugin_id)
@@ -406,6 +456,21 @@ class PluginManager:
         record = self._get_record(plugin_id)
         if record.manifest.frontend.ui_mode != "esm":
             return None
+        if self._environment == "production":
+            cache_key = (plugin_id, asset_path)
+            if cache_key in self._production_ui_assets:
+                return self._production_ui_assets[cache_key]
+            resolved = self._resolve_ui_asset_uncached(record, asset_path)
+            if resolved is not None:
+                self._production_ui_assets[cache_key] = resolved
+            return resolved
+        return self._resolve_ui_asset_uncached(record, asset_path)
+
+    def _resolve_ui_asset_uncached(
+        self,
+        record: PluginRecord,
+        asset_path: str,
+    ) -> tuple[Path, str] | None:
         try:
             source_root = record.candidate.source_dir.resolve()
             dist_root = (source_root / "ui" / "dist").resolve()
@@ -415,7 +480,7 @@ class PluginManager:
             if resolved is None:
                 return None
             return resolved, self._hash_asset_file(resolved)
-        except OSError:
+        except (OSError, RuntimeError):
             return None
 
     def _hash_asset_file(self, resolved: Path) -> str:
@@ -433,6 +498,14 @@ class PluginManager:
         return digest
 
     def _build_frontend_view(self, record: PluginRecord) -> FrontendView:
+        if (
+            self._environment == "production"
+            and record.manifest.id in self._production_frontend_views
+        ):
+            return self._production_frontend_views[record.manifest.id]
+        return self._compute_frontend_view(record)
+
+    def _compute_frontend_view(self, record: PluginRecord) -> FrontendView:
         frontend = record.manifest.frontend
         entry_url: str | None = None
         style_url: str | None = None
@@ -631,8 +704,28 @@ class PluginManager:
                     )
                 owners[capability] = manifest.id
 
-    @staticmethod
-    def _has_reserved_route(router: APIRouter | None) -> bool:
+    @classmethod
+    def _iter_route_matchers(
+        cls,
+        routes: Iterable[object],
+        prefix: str = "",
+    ) -> Iterable[tuple[str | None, re.Pattern[str] | None]]:
+        for route in routes:
+            raw_path = getattr(route, "path", None)
+            full_path = f"{prefix}{raw_path}" if isinstance(raw_path, str) else None
+            if prefix and full_path is not None:
+                compiled: re.Pattern[str] | None = compile_path(full_path)[0]
+            else:
+                raw_regex = getattr(route, "path_regex", None)
+                compiled = raw_regex if isinstance(raw_regex, re.Pattern) else None
+            yield full_path, compiled
+            nested_routes = getattr(route, "routes", None)
+            if nested_routes is not None:
+                nested_prefix = (full_path or prefix).rstrip("/")
+                yield from cls._iter_route_matchers(nested_routes, nested_prefix)
+
+    @classmethod
+    def _has_reserved_route(cls, router: APIRouter | None) -> bool:
         if router is None:
             return False
         reserved_variants = (
@@ -644,18 +737,16 @@ class PluginManager:
             *(
                 path
                 for prefix in RESERVED_PLUGIN_PREFIXES
-                for path in (prefix, f"{prefix}/", f"{prefix}/entry.js")
+                for path in (prefix, f"{prefix}/", f"{prefix}/entry.js", f"{prefix}/x/y")
             ),
         )
-        for route in router.routes:
-            route_path = getattr(route, "path", None)
-            if isinstance(route_path, str) and any(
+        for route_path, path_regex in cls._iter_route_matchers(router.routes):
+            if route_path is not None and any(
                 route_path == prefix or route_path.startswith(f"{prefix}/")
                 for prefix in RESERVED_PLUGIN_PREFIXES
             ):
                 return True
-            path_regex = getattr(route, "path_regex", None)
-            if isinstance(path_regex, re.Pattern) and any(
+            if path_regex is not None and any(
                 path_regex.fullmatch(path) is not None for path in reserved_variants
             ):
                 return True

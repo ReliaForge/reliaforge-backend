@@ -756,6 +756,27 @@ async def test_enabled_and_disabled_plugin_filters_enforce_required_dependencies
         broken_required.validate()
 
 
+def test_selection_filter_ignores_duplicate_ids_of_unselected_plugins(tmp_path: Path) -> None:
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    scaffold_plugin("dup_plugin", root_a)
+    scaffold_plugin("dup_plugin", root_b)
+    scaffold_plugin("keep_plugin", root_a)
+
+    manager = PluginManager(
+        (root_a, root_b),
+        1.0,
+        1.0,
+        disabled_plugins=["dup_plugin"],
+    )
+    manager.discover()
+    manager.validate()
+    assert [view.id for view in manager.list_views().plugins] == ["keep_plugin"]
+
+    with pytest.raises(PluginOperationError, match="duplicate plugin id: dup_plugin"):
+        PluginManager((root_a, root_b), 1.0, 1.0).discover()
+
+
 async def test_lifecycle_operations_emit_structured_audit_log_and_event(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -834,3 +855,49 @@ async def test_lifecycle_operations_emit_structured_audit_log_and_event(
         "plugin lifecycle audit action=stop plugin_id=demo actor=mallory outcome=failed"
         in caplog.text
     )
+
+
+async def test_lifecycle_audit_escapes_logs_bounds_slow_observers_and_logs_cancellation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    manager = PluginManager((_bundled_root(),), 0.12, 1.0)
+    manager.discover()
+    manager.validate()
+    await manager.start_all()
+
+    async def slow_observer(event: PluginEvent) -> None:
+        await asyncio.sleep(0.5)
+
+    manager._events.subscribe("platform.plugin.lifecycle", "slow_observer", slow_observer)
+    loop = asyncio.get_running_loop()
+    try:
+        started_at = loop.time()
+        with caplog.at_level(logging.INFO, logger="reliaforge"):
+            await manager.stop_plugin("runbook", actor="bad\nactor\r\\x")
+        elapsed = loop.time() - started_at
+        assert elapsed < 0.25
+        assert "actor=bad\\nactor\\r\\\\x" in caplog.text
+        assert "plugin lifecycle audit publish timed out" in caplog.text
+
+        runbook = manager._records["runbook"].instance
+        assert runbook is not None
+        entered = asyncio.Event()
+
+        async def blocking_init() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        runbook._on_initialize = blocking_init  # type: ignore[method-assign]
+        task = asyncio.create_task(manager.start_plugin("runbook", actor="cancel-actor"))
+        await entered.wait()
+        task.cancel()
+        with caplog.at_level(logging.INFO, logger="reliaforge"):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert (
+            "plugin lifecycle audit action=start plugin_id=runbook "
+            "actor=cancel-actor outcome=cancelled"
+        ) in caplog.text
+    finally:
+        manager._events.unsubscribe_owner("slow_observer")
+        await manager.stop_all()

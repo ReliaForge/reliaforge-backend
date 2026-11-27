@@ -43,7 +43,10 @@ def _requires_origin_check(conn: HTTPConnection) -> bool:
 
 
 def _is_allowed_origin(origin: str, conn: HTTPConnection, settings: AppSettings) -> bool:
-    parsed = urlsplit(origin.strip())
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
@@ -62,6 +65,7 @@ def _is_allowed_origin(origin: str, conn: HTTPConnection, settings: AppSettings)
     if settings.auth_mode == "development":
         host = f"[{settings.host}]" if ":" in settings.host else settings.host
         allowed_origins.add(f"http://{host.lower()}:{settings.port}")
+        return normalized in allowed_origins
     if normalized in allowed_origins:
         return True
     host_header = conn.headers.get("host", "").strip().lower()

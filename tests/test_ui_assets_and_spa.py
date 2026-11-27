@@ -199,7 +199,7 @@ def test_ui_asset_route_enforces_auth_allowlist_mime_cache_and_traversal(
             headers=auth_headers,
         )
         assert matching.status_code == 200
-        assert matching.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert matching.headers["cache-control"] == "private, max-age=31536000, immutable"
 
         mismatched = prod_client.get(
             "/api/v1/plugins/esm_assets/ui/entry.js?v=stalehash1234",
@@ -216,15 +216,64 @@ def test_ui_asset_route_enforces_auth_allowlist_mime_cache_and_traversal(
         assert no_query.headers["cache-control"] == "no-cache"
 
 
+def test_production_precomputes_ui_hashes_and_handles_symlink_loop_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reliaforge.assets import resolve_safe_file
+
+    plugin_dir = _scaffold_esm_plugin(tmp_path, "prod_cached")
+    dist_dir = plugin_dir / "ui" / "dist"
+    initial_bytes = (dist_dir / "entry.js").read_bytes()
+    initial_hash = hashlib.sha256(initial_bytes).hexdigest()[:12]
+
+    prod_settings = AppSettings(
+        _env_file=None,
+        environment="production",
+        host="0.0.0.0",
+        auth_mode="proxy",
+        plugin_paths=str(tmp_path),
+        plugin_entry_points=False,
+        proxy_shared_secret=SecretStr("test-proxy-value-with-at-least-32-chars"),
+        proxy_trusted_networks=["127.0.0.0/8"],
+    )
+    app = create_app(prod_settings)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # Mutate entry.js after validate(); production view keeps precomputed hash without stat.
+        (dist_dir / "entry.js").write_bytes(b"export default { modified: true };\n")
+        monkeypatch.setattr(
+            Path,
+            "stat",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("production get_view must not stat UI bundles")
+            ),
+        )
+        view = client.get("/api/v1/plugins/prod_cached").json()
+        assert view["frontend"]["entry_url"] == (
+            f"/api/v1/plugins/prod_cached/ui/entry.js?v={initial_hash}"
+        )
+
+    def raise_symlink_loop(path_obj: Path, strict: bool = False) -> Path:
+        if path_obj.name == "loop.js":
+            raise RuntimeError("Symlink loop from loop.js")
+        return path_obj
+
+    monkeypatch.undo()
+    monkeypatch.setattr(Path, "resolve", raise_symlink_loop)
+    assert resolve_safe_file(dist_dir, "loop.js") is None
+
+
 def test_console_dir_serves_spa_and_blocks_api_or_traversal_fallbacks(tmp_path: Path) -> None:
     console_dir = tmp_path / "console"
     assets_dir = console_dir / "assets"
     assets_dir.mkdir(parents=True)
     (console_dir / "index.html").write_text("<html><body>Console</body></html>", encoding="utf-8")
-    (assets_dir / "main-abc123.js").write_text("console.log('app');", encoding="utf-8")
+    (assets_dir / "main-abc12345.js").write_text("console.log('app');", encoding="utf-8")
+    (assets_dir / "unhashed.js").write_text("console.log('unhashed');", encoding="utf-8")
     (tmp_path / "host-secret.txt").write_text("top-secret", encoding="utf-8")
 
     prod_settings = AppSettings(
+        _env_file=None,
         environment="production",
         host="0.0.0.0",
         auth_mode="proxy",
@@ -241,18 +290,29 @@ def test_console_dir_serves_spa_and_blocks_api_or_traversal_fallbacks(tmp_path: 
         assert root_resp.headers["x-content-type-options"] == "nosniff"
         assert "Console" in root_resp.text
 
-        asset_resp = client.get("/assets/main-abc123.js")
+        asset_resp = client.get("/assets/main-abc12345.js")
         assert asset_resp.status_code == 200
         assert asset_resp.headers["content-type"] == "text/javascript; charset=utf-8"
         assert asset_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        unhashed_resp = client.get("/assets/unhashed.js")
+        assert unhashed_resp.status_code == 200
+        assert unhashed_resp.headers["cache-control"] == "no-cache"
 
         spa_route = client.get("/p/kubernetes/pods")
         assert spa_route.status_code == 200
         assert "Console" in spa_route.text
 
+        trailing_spa_route = client.get("/p/runbook/")
+        assert trailing_spa_route.status_code == 200
+        assert "Console" in trailing_spa_route.text
+
+        assert client.get("/assets/").status_code == 404
         assert client.get("/assets/missing.js").status_code == 404
         assert client.get("/api/v1/does-not-exist").status_code == 404
         assert client.get("/api/unknown").status_code == 404
+        assert client.get("/api/v1/plugins/", follow_redirects=False).status_code == 307
+        assert client.get("/api/v1/plugins/runbook/stop").status_code == 405
         assert client.get("/api/v1/openapi.json").status_code == 404
         assert client.get("/%2e%2e/host-secret.txt").status_code == 404
         assert client.post("/p/kubernetes/pods").status_code == 405
@@ -260,6 +320,7 @@ def test_console_dir_serves_spa_and_blocks_api_or_traversal_fallbacks(tmp_path: 
     empty_console = tmp_path / "empty-console"
     empty_console.mkdir()
     dev_settings = AppSettings(
+        _env_file=None,
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
@@ -270,5 +331,9 @@ def test_console_dir_serves_spa_and_blocks_api_or_traversal_fallbacks(tmp_path: 
         assert dev_client.get("/").status_code == 404
         openapi = dev_client.get("/api/v1/openapi.json").json()
         assert "/{spa_path:path}" not in openapi["paths"]
+        ui_response_content = openapi["paths"]["/api/v1/plugins/{plugin_id}/ui/{asset_path}"][
+            "get"
+        ]["responses"]["200"].get("content", {})
+        assert "application/json" not in ui_response_content
         assert "FrontendView" in openapi["components"]["schemas"]
         assert "optional" in openapi["components"]["schemas"]["PluginDependency"]["properties"]
