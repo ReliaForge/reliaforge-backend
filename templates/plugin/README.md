@@ -24,7 +24,7 @@ before calling the API.
 
 ## Add your own function
 
-The [plugin tutorial](https://github.com/SajoLuo/reliaforge-backend/blob/main/docs/plugin-development.md)
+The [plugin tutorial](https://github.com/ReliaForge/reliaforge-backend/blob/main/docs/plugin-development.md)
 shows how to add a Python lookup function and an API that calls it, with complete files and requests.
 For this plugin:
 

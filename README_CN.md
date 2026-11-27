@@ -9,7 +9,7 @@ ReliaForge 是插件式运维平台。本仓库的后端在一个 FastAPI 进程
 同一个平台。
 
 本仓库包含后端、两个安全示例插件，以及生成新插件的命令。可选的 Web 控制台位于
-[`reliaforge-frontend`](https://github.com/SajoLuo/reliaforge-frontend)。可以查看
+[`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend)。可以查看
 [项目文档](https://reliaforge.dev/zh/)，也可以打开[只读在线演示](https://demo.reliaforge.dev/#/zh/)。
 
 ## 快速开始

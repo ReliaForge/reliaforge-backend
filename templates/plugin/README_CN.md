@@ -23,7 +23,7 @@ curl --fail http://127.0.0.1:8000/api/v1/plugins/{{plugin_id}}/message
 
 ## 加入自己的函数
 
-[插件教程](https://github.com/SajoLuo/reliaforge-backend/blob/main/docs/zh/plugin-development.md)提供了
+[插件教程](https://github.com/ReliaForge/reliaforge-backend/blob/main/docs/zh/plugin-development.md)提供了
 查询函数和调用它的 API 的完整文件、请求示例。修改当前插件时：
 
 - 保持目录名和 Manifest 中的 ID 都为 `{{plugin_id}}`。
