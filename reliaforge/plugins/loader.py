@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 from dataclasses import dataclass
+from importlib.metadata import entry_points
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -16,6 +17,34 @@ from reliaforge.plugins.contract import BasePlugin, PluginManifest
 
 class PluginLoadError(RuntimeError):
     """Raised when a manifest or declared entry point cannot be loaded."""
+
+
+def discover_entry_point_roots(group: str = "reliaforge.plugins") -> tuple[Path, ...]:
+    """Resolve plugin root directories from entry points without importing plugins."""
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    selected = sorted(entry_points(group=group), key=lambda item: (item.name, item.value))
+    for entry_point in selected:
+        module_name = entry_point.value.strip()
+        if not module_name or ":" in module_name:
+            raise PluginLoadError(
+                f"plugin entry point must reference a package: {entry_point.name}"
+            )
+        try:
+            spec = importlib.util.find_spec(module_name)
+        except (ImportError, ValueError) as exc:
+            raise PluginLoadError(
+                f"plugin entry point package not found: {entry_point.name}"
+            ) from exc
+        if spec is None or not spec.submodule_search_locations:
+            raise PluginLoadError(f"plugin entry point package not found: {entry_point.name}")
+        for location in spec.submodule_search_locations:
+            resolved = Path(location).resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(resolved)
+    return tuple(roots)
 
 
 @dataclass(frozen=True)

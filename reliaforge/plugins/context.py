@@ -8,7 +8,7 @@ from pydantic import JsonValue
 
 from reliaforge.events import EventBus, EventDeliveryReport, EventHandler, PluginEvent
 from reliaforge.plugins.settings import PluginSettings
-from reliaforge.services import ServiceContainer
+from reliaforge.services import ServiceContainer, ServiceNotFoundError
 
 ServiceT = TypeVar("ServiceT")
 ServiceT_co = TypeVar("ServiceT_co", covariant=True)
@@ -84,6 +84,18 @@ class PluginContext:
         if not compatible:
             raise ServiceInterfaceError(f"service interface is incompatible: {name}")
         return cast(ServiceT, instance)
+
+    def try_get_service(
+        self,
+        name: str,
+        interface: RuntimeInterface[ServiceT],
+    ) -> ServiceT | None:
+        """Resolve an optional capability or return None when it is unregistered."""
+
+        try:
+            return self.get_service(name, interface)
+        except ServiceNotFoundError:
+            return None
 
     def get_settings(self, expected_type: type[SettingsT]) -> SettingsT:
         """Return the manager-created settings instance with a runtime type check."""

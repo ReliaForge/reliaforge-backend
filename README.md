@@ -60,6 +60,7 @@ test. Continue with the [plugin development guide](docs/plugin-development.md).
 - `GET /api/v1/ready` — startup readiness
 - `GET /api/v1/plugins` — plugin list
 - `GET /api/v1/plugins/{plugin_id}` — plugin detail
+- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` — plugin UI bundle assets
 - `POST /api/v1/plugins/{plugin_id}/start`
 - `POST /api/v1/plugins/{plugin_id}/stop`
 - `POST /api/v1/plugins/{plugin_id}/restart`

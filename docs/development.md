@@ -21,8 +21,15 @@ shell or deployment environment.
 
 `RELIAFORGE_CORS_ORIGINS` is a JSON list of exact HTTP origins, each with a protocol, host, and port. `.env.example` allows the local
 frontend at `http://127.0.0.1:5530`. An empty list disables cross-origin access, and wildcard origins
-are rejected. A browser management request with an `Origin` header must come from the backend origin
-or this list.
+are rejected. `RELIAFORGE_TRUSTED_ORIGINS` accepts additional exact origins allowed for CSRF checks
+without adding CORS headers. Write requests (`POST`, `PUT`, `PATCH`, `DELETE`) and WebSocket
+handshakes reject `Sec-Fetch-Site: cross-site` and require any `Origin` header to match
+`RELIAFORGE_CORS_ORIGINS`, `RELIAFORGE_TRUSTED_ORIGINS`, or the request `Host`.
+
+Set `RELIAFORGE_CONSOLE_DIR` to a built console directory containing `index.html` to serve the web
+console and non-`/api` client routes directly from the backend process. Use `RELIAFORGE_PLUGIN_ENTRY_POINTS`,
+`RELIAFORGE_ENABLED_PLUGINS`, and `RELIAFORGE_DISABLED_PLUGINS` to control packaged entry-point
+discovery and active plugin selection.
 
 ## Configure production authentication
 

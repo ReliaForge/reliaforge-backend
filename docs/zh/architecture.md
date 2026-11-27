@@ -18,9 +18,11 @@ FastAPI application
 
 ## 发现与依赖检查
 
-管理器会先读取所有 `manifest.json`，再导入 Python 代码。它会检查重复 ID、API 版本、缺失或
-不兼容的依赖、循环依赖和重复能力名称。任何校验错误都会停止后端启动。完整依赖图通过后，
-才会按依赖顺序导入插件。
+管理器会先从配置目录和已安装的 `reliaforge.plugins` entry points 读取所有 `manifest.json`，再导入
+Python 代码。应用 `enabled_plugins` 或 `disabled_plugins` 过滤后，管理器检查重复 ID、API 版本、
+缺失或不兼容的依赖、循环依赖和重复能力名称。可选依赖（`"optional": true`）在缺失时跳过，存在时
+检查版本并加入启动顺序，但不会阻塞消费方或提供方停止。任何校验错误都会停止后端启动。完整依赖图
+通过后，才会按依赖顺序导入插件。
 
 导入或构造失败会生成一条不包含原始异常文本的 `load_error` 记录。依赖该插件的插件会变成
 `dependency_unavailable`。无关插件和管理 API 仍然可用。再次加载之前，失败导入会从临时
@@ -32,10 +34,10 @@ FastAPI application
 移除该插件自己的注册项。插件的停止钩子负责释放客户端、任务等资源，初始化只完成了一部分
 时也要能够释放。
 
-插件在 `capabilities` 中列出共享服务，并在初始化时注册。消费者按名称获取服务，再用自己定义的
-可运行时检查 Python `Protocol` 校验。声明的服务没有注册，或插件注册了未声明的服务时，启动
-会失败。消费者必须先在 `dependencies` 中声明提供者，否则获取服务时会报
-`UndeclaredDependencyError`，初始化失败。
+插件在 `capabilities` 中列出共享服务，并在初始化时注册。消费者通过 `context.get_service(...)` 或
+`context.try_get_service(...)` 按名称获取服务，再用自己定义的可运行时检查 Python `Protocol` 校验。
+声明的服务没有注册，或插件注册了未声明的服务时，启动会失败。消费者必须先在 `dependencies` 中声明
+提供者，否则获取服务时会报 `UndeclaredDependencyError`，初始化失败。
 
 ## 配置
 

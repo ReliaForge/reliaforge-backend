@@ -227,13 +227,14 @@ Python 代码释放资源。
 ## 路由与共享服务
 
 ReliaForge 把每个路由挂载到 `/api/v1/plugins/{plugin_id}` 下。业务逻辑放在服务中，HTTP
-校验放在路由中。根路径下的 `/start`、`/stop` 和 `/restart` 保留给插件启停操作。
+校验放在路由中。根路径下的 `/start`、`/stop`、`/restart` 与 `/ui` 前缀保留给平台启停操作和插件
+前端包资产。
 
-跨域开发请求支持 `GET` 和 `POST`。插件路由需要其他 HTTP Method 时，请把前端和后端部署在
-同一个来源下，即协议、主机和端口都相同。
+跨域开发请求支持 `GET`、`POST`、`PUT`、`PATCH` 和 `DELETE`。
 
-使用其他插件共享的 Python 服务时，先把提供者写进 `dependencies`，再定义需要的接口，按
-名称从上下文获取服务。未声明提供者依赖时，平台会拒绝这次获取：
+使用其他插件共享的 Python 服务时，先把提供者写进 `dependencies`（如果消费方可在无该服务时运行，
+可加 `"optional": true`），再定义需要的接口，按名称从上下文获取服务（必需服务用 `get_service`，
+可选服务用 `try_get_service`）。未声明提供者依赖时，平台会拒绝这次获取：
 
 ```python
 from typing import Protocol, runtime_checkable

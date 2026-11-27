@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+from importlib.metadata import EntryPoint
 from pathlib import Path
 
 import pytest
 
 from reliaforge.plugins.dependency import PluginDependencyError
-from reliaforge.plugins.loader import PluginLoadError
+from reliaforge.plugins.loader import PluginLoadError, discover_entry_point_roots
 from reliaforge.plugins.manager import PluginManager, PluginOperationError
 from reliaforge.scaffold import scaffold_plugin
 
@@ -210,7 +211,18 @@ def test_invalid_entrypoint_class_is_isolated_as_load_error(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     "reserved_path",
-    ["/start", "/stop/", "/restart", "/{action}", "/{path:path}"],
+    [
+        "/start",
+        "/stop/",
+        "/restart",
+        "/ui",
+        "/ui/",
+        "/ui/entry.js",
+        "/ui/chunks/vendor.js",
+        "/ui/{asset_path:path}",
+        "/{action}",
+        "/{path:path}",
+    ],
 )
 def test_reserved_lifecycle_routes_are_isolated(
     tmp_path: Path,
@@ -337,3 +349,105 @@ async def test_service_consumption_requires_a_declared_provider(
             assert (await manager.stop_plugin("demo")).state == "stopped"
     finally:
         await manager.stop_all()
+
+
+@pytest.mark.parametrize("allowed_path", ["/ui-settings", "/admin/ui"])
+def test_non_reserved_ui_lookalike_routes_remain_available(
+    tmp_path: Path,
+    allowed_path: str,
+) -> None:
+    plugin_dir = scaffold_plugin("ui_lookalike", tmp_path)
+    router_path = plugin_dir / "router.py"
+    source = router_path.read_text(encoding="utf-8")
+    router_path.write_text(
+        source.replace('@router.get("/message"', f'@router.get("{allowed_path}"'),
+        encoding="utf-8",
+    )
+
+    manager = PluginManager((tmp_path,), 1.0, 1.0)
+    manager.discover()
+    manager.validate()
+
+    assert manager.get_view("ui_lookalike").state == "validated"
+    assert [plugin_id for plugin_id, _ in manager.routers()] == ["ui_lookalike"]
+
+
+def test_reserved_ui_mount_is_isolated(tmp_path: Path) -> None:
+    plugin_dir = scaffold_plugin("reserved_ui_mount", tmp_path)
+    router_path = plugin_dir / "router.py"
+    source = router_path.read_text(encoding="utf-8")
+    source = source.replace(
+        "from fastapi import APIRouter, HTTPException, status",
+        "from fastapi import APIRouter, HTTPException, status\n"
+        "from starlette.applications import Starlette\n"
+        "from starlette.routing import Mount",
+    )
+    router_path.write_text(
+        source.replace(
+            "    return router",
+            '    router.routes.append(Mount("/ui/static", app=Starlette()))\n    return router',
+        ),
+        encoding="utf-8",
+    )
+
+    manager = PluginManager((tmp_path,), 1.0, 1.0)
+    manager.discover()
+    manager.validate()
+
+    assert manager.get_view("reserved_ui_mount").health.details == {"reason": "reserved_route"}
+    assert manager.routers() == ()
+
+
+def test_entry_point_discovery_finds_roots_without_importing_plugin_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package_root = tmp_path / "ep_pkg"
+    plugins_root = package_root / "plugins"
+    plugins_root.mkdir(parents=True)
+    (package_root / "__init__.py").write_text("", encoding="utf-8")
+    (plugins_root / "__init__.py").write_text("", encoding="utf-8")
+    plugin_dir = scaffold_plugin("entry_plugin", plugins_root)
+    marker = tmp_path / "entry-plugin-imported.marker"
+    _prepend_import_marker(plugin_dir, marker)
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    fake_ep = EntryPoint(name="official", value="ep_pkg.plugins", group="reliaforge.plugins")
+    monkeypatch.setattr(
+        "reliaforge.plugins.loader.entry_points",
+        lambda *, group: [fake_ep] if group == "reliaforge.plugins" else [],
+    )
+
+    roots = discover_entry_point_roots()
+    assert roots == (plugins_root.resolve(),)
+
+    manager = PluginManager((*roots, plugins_root), 1.0, 1.0)
+    manager.discover()
+    assert not marker.exists()
+    manager.validate()
+    assert marker.exists()
+    assert manager.get_view("entry_plugin").state == "validated"
+
+
+def test_entry_point_discovery_rejects_invalid_entry_points(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad_ep = EntryPoint(name="broken", value="pkg.mod:Attr", group="reliaforge.plugins")
+    monkeypatch.setattr(
+        "reliaforge.plugins.loader.entry_points",
+        lambda *, group: [bad_ep] if group == "reliaforge.plugins" else [],
+    )
+    with pytest.raises(PluginLoadError, match="must reference a package"):
+        discover_entry_point_roots()
+
+    missing_ep = EntryPoint(
+        name="missing",
+        value="nonexistent_reliaforge_pkg.plugins",
+        group="reliaforge.plugins",
+    )
+    monkeypatch.setattr(
+        "reliaforge.plugins.loader.entry_points",
+        lambda *, group: [missing_ep] if group == "reliaforge.plugins" else [],
+    )
+    with pytest.raises(PluginLoadError, match="package not found"):
+        discover_entry_point_roots()

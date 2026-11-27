@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from pathlib import Path
 
@@ -10,15 +11,17 @@ from fastapi.testclient import TestClient
 
 from reliaforge.app import create_app
 from reliaforge.config import AppSettings
-from reliaforge.events import EventBus
+from reliaforge.events import EventBus, PluginEvent
 from reliaforge.plugins.context import PluginContext
 from reliaforge.plugins.contract import (
     BasePlugin,
     HealthStatus,
+    PluginAction,
     PluginHealth,
     PluginManifest,
     PluginState,
 )
+from reliaforge.plugins.dependency import PluginDependencyError
 from reliaforge.plugins.manager import PluginManager, PluginOperationError
 from reliaforge.scaffold import scaffold_plugin
 from reliaforge.services import ServiceContainer
@@ -256,6 +259,7 @@ def test_shutdown_timeout_does_not_mask_startup_failure() -> None:
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
+        plugin_entry_points=False,
         shutdown_timeout_seconds=0.02,
     )
     app = create_app(settings)
@@ -517,6 +521,7 @@ def test_start_timeout_returns_503_instead_of_success(tmp_path: Path) -> None:
         host="127.0.0.1",
         auth_mode="development",
         plugin_paths=str(tmp_path),
+        plugin_entry_points=False,
         plugin_operation_timeout_seconds=0.01,
         app_startup_timeout_seconds=1.0,
     )
@@ -527,7 +532,7 @@ def test_start_timeout_returns_503_instead_of_success(tmp_path: Path) -> None:
 
 
 async def test_restart_uses_one_end_to_end_operation_deadline() -> None:
-    manager = PluginManager((_bundled_root(),), 0.05, 1.0)
+    manager = PluginManager((_bundled_root(),), 0.12, 1.0)
     manager.discover()
     manager.validate()
     await manager.start_all()
@@ -536,11 +541,11 @@ async def test_restart_uses_one_end_to_end_operation_deadline() -> None:
     original_stop = runbook._on_stop
 
     async def delayed_stop() -> None:
-        await asyncio.sleep(0.03)
+        await asyncio.sleep(0.04)
         await original_stop()
 
     async def delayed_start() -> None:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.12)
 
     runbook._on_stop = delayed_stop  # type: ignore[method-assign]
     runbook._on_start = delayed_start  # type: ignore[method-assign]
@@ -550,7 +555,7 @@ async def test_restart_uses_one_end_to_end_operation_deadline() -> None:
     with pytest.raises(PluginOperationError, match="startup timed out"):
         await manager.restart_plugin("runbook")
 
-    assert loop.time() - started_at < 0.09
+    assert loop.time() - started_at < 0.15
     assert runbook.context is None
     assert runbook.state is PluginState.ERROR
 
@@ -562,6 +567,7 @@ def test_app_startup_timeout_cleans_already_started_plugins(tmp_path: Path) -> N
         host="127.0.0.1",
         auth_mode="development",
         plugin_paths=str(tmp_path),
+        plugin_entry_points=False,
         plugin_operation_timeout_seconds=1.0,
         app_startup_timeout_seconds=0.01,
     )
@@ -628,6 +634,7 @@ def test_failed_plugin_and_blocked_dependent_leave_management_api_available(
         host="127.0.0.1",
         auth_mode="development",
         plugin_paths=str(tmp_path),
+        plugin_entry_points=False,
     )
     with TestClient(create_app(settings)) as client:
         catalog = client.get("/api/v1/plugins")
@@ -674,3 +681,156 @@ async def test_platform_status_counts_are_mutually_exclusive_and_complete() -> N
     assert errored.error == 1
     assert errored.stopped == 1
     assert errored.total == (errored.running + errored.degraded + errored.stopped + errored.error)
+
+
+async def test_optional_dependencies_do_not_block_consumer_or_provider_stop(
+    tmp_path: Path,
+) -> None:
+    missing_consumer = scaffold_plugin("missing_opt_consumer", tmp_path)
+    missing_manifest = json.loads((missing_consumer / "manifest.json").read_text(encoding="utf-8"))
+    missing_manifest["dependencies"] = [
+        {"id": "absent_provider", "version": "^1.0.0", "optional": True}
+    ]
+    (missing_consumer / "manifest.json").write_text(
+        json.dumps(missing_manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    broken_provider = scaffold_plugin("broken_opt_provider", tmp_path)
+    (broken_provider / "plugin.py").write_text(
+        'raise RuntimeError("broken optional provider")\n',
+        encoding="utf-8",
+    )
+
+    working_provider = scaffold_plugin("working_opt_provider", tmp_path)
+    consumer = scaffold_plugin("opt_consumer", tmp_path)
+    consumer_manifest = json.loads((consumer / "manifest.json").read_text(encoding="utf-8"))
+    consumer_manifest["dependencies"] = [
+        {"id": "broken_opt_provider", "version": "^0.1.0", "optional": True},
+        {"id": "working_opt_provider", "version": "^0.1.0", "optional": True},
+    ]
+    (consumer / "manifest.json").write_text(
+        json.dumps(consumer_manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    manager = PluginManager((tmp_path,), 1.0, 1.0)
+    manager.discover()
+    manager.validate()
+    assert manager.get_view("broken_opt_provider").state is PluginState.ERROR
+    assert manager.get_view("opt_consumer").state is PluginState.VALIDATED
+    assert manager.get_view("missing_opt_consumer").state is PluginState.VALIDATED
+
+    await manager.start_all()
+    try:
+        assert manager.get_view("missing_opt_consumer").state is PluginState.RUNNING
+        assert manager.get_view("opt_consumer").state is PluginState.RUNNING
+        assert manager.get_view(working_provider.name).available_actions == [
+            PluginAction.STOP,
+            PluginAction.RESTART,
+        ]
+
+        stopped_provider = await manager.stop_plugin("working_opt_provider")
+        assert stopped_provider.state is PluginState.STOPPED
+
+        restarted_consumer = await manager.restart_plugin("opt_consumer")
+        assert restarted_consumer.state is PluginState.RUNNING
+    finally:
+        await manager.stop_all()
+
+
+async def test_enabled_and_disabled_plugin_filters_enforce_required_dependencies() -> None:
+    only_demo = PluginManager((_bundled_root(),), 5.0, 1.0, enabled_plugins=["demo"])
+    only_demo.discover()
+    only_demo.validate()
+    assert [view.id for view in only_demo.list_views().plugins] == ["demo"]
+
+    without_runbook = PluginManager((_bundled_root(),), 5.0, 1.0, disabled_plugins=["runbook"])
+    without_runbook.discover()
+    without_runbook.validate()
+    assert [view.id for view in without_runbook.list_views().plugins] == ["demo"]
+
+    broken_required = PluginManager((_bundled_root(),), 5.0, 1.0, disabled_plugins=["demo"])
+    broken_required.discover()
+    with pytest.raises(PluginDependencyError, match="missing dependency for runbook: demo"):
+        broken_required.validate()
+
+
+async def test_lifecycle_operations_emit_structured_audit_log_and_event(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    manager = PluginManager((_bundled_root(),), 5.0, 1.0)
+    manager.discover()
+    manager.validate()
+    await manager.start_all()
+
+    events: list[PluginEvent] = []
+
+    async def capture_audit(event: PluginEvent) -> None:
+        events.append(event)
+
+    manager._events.subscribe("platform.plugin.lifecycle", "audit_test", capture_audit)
+    try:
+        with caplog.at_level(logging.INFO, logger="reliaforge"):
+            await manager.stop_plugin("runbook", actor="alice")
+            await manager.start_plugin("runbook", actor="bob")
+            await manager.restart_plugin("runbook", actor="carol")
+            with pytest.raises(PluginOperationError, match="active dependents prevent stop"):
+                await manager.stop_plugin("demo", actor="mallory")
+    finally:
+        await manager.stop_all()
+
+    assert [(event.topic, event.plugin_id, event.payload) for event in events] == [
+        (
+            "platform.plugin.lifecycle",
+            "platform",
+            {
+                "actor": "alice",
+                "plugin_id": "runbook",
+                "action": "stop",
+                "outcome": "succeeded",
+                "state": "stopped",
+            },
+        ),
+        (
+            "platform.plugin.lifecycle",
+            "platform",
+            {
+                "actor": "bob",
+                "plugin_id": "runbook",
+                "action": "start",
+                "outcome": "succeeded",
+                "state": "running",
+            },
+        ),
+        (
+            "platform.plugin.lifecycle",
+            "platform",
+            {
+                "actor": "carol",
+                "plugin_id": "runbook",
+                "action": "restart",
+                "outcome": "succeeded",
+                "state": "running",
+            },
+        ),
+        (
+            "platform.plugin.lifecycle",
+            "platform",
+            {
+                "actor": "mallory",
+                "plugin_id": "demo",
+                "action": "stop",
+                "outcome": "failed",
+                "state": "running",
+            },
+        ),
+    ]
+    assert (
+        "plugin lifecycle audit action=stop plugin_id=runbook actor=alice outcome=succeeded"
+        in caplog.text
+    )
+    assert (
+        "plugin lifecycle audit action=stop plugin_id=demo actor=mallory outcome=failed"
+        in caplog.text
+    )

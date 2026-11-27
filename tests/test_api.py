@@ -55,7 +55,17 @@ def test_probes_status_and_catalog_return_exact_public_shapes(test_settings: App
         assert plugin["id"] == "demo"
         assert plugin["state"] == "running"
         assert plugin["available_actions"] == []
-        assert plugins["runbook"]["dependencies"] == [{"id": "demo", "version": "^1.0.0"}]
+        assert plugin["frontend"] == {
+            "category": "Examples",
+            "ui_mode": "none",
+            "nav": [],
+            "provides_themes": [],
+            "entry_url": None,
+            "style_url": None,
+        }
+        assert plugins["runbook"]["dependencies"] == [
+            {"id": "demo", "version": "^1.0.0", "optional": False}
+        ]
         assert plugins["runbook"]["capabilities"] == ["runbook.preview"]
         assert plugins["runbook"]["available_actions"] == ["stop", "restart"]
         assert plugins["runbook"]["settings_schema"]["properties"]["steps"]["maxItems"] == 10

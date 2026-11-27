@@ -18,6 +18,7 @@ from reliaforge.plugins.context import (
     PluginContext,
     PluginSettingsTypeError,
     ServiceInterfaceError,
+    UndeclaredDependencyError,
 )
 from reliaforge.plugins.contract import BasePlugin, PluginHealth, PluginManifest
 from reliaforge.plugins.manager import PluginManager
@@ -110,6 +111,22 @@ def test_get_service_enforces_caller_owned_runtime_protocol() -> None:
         context.get_service("provider.missing", MessageCapability)
     with pytest.raises(ServiceInterfaceError, match="interface is incompatible"):
         context.get_service("provider.other", MessageCapability)
+
+
+def test_try_get_service_handles_optional_missing_undeclared_and_incompatible() -> None:
+    services = ServiceContainer()
+    services.register("provider.message", "provider", CompatibleService())
+    services.register("provider.other", "provider", IncompatibleService())
+    services.register("undeclared.service", "other_plugin", CompatibleService())
+    context = PluginContext("consumer", services, EventBus(1.0), dependencies=("provider",))
+
+    found = context.try_get_service("provider.message", MessageCapability)
+    assert found is not None and found.message() == "ready"
+    assert context.try_get_service("provider.missing", MessageCapability) is None
+    with pytest.raises(UndeclaredDependencyError, match="not declared"):
+        context.try_get_service("undeclared.service", MessageCapability)
+    with pytest.raises(ServiceInterfaceError, match="interface is incompatible"):
+        context.try_get_service("provider.other", MessageCapability)
 
 
 def test_manager_owns_env_prefix_nested_parsing_and_settings_injection(

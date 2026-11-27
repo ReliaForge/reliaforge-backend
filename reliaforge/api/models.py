@@ -7,13 +7,26 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from reliaforge.plugins.contract import (
-    FrontendMetadata,
+    FrontendNavItem,
     PluginAction,
     PluginDependency,
     PluginHealth,
     PluginState,
 )
 from reliaforge.runtime import RuntimePhase
+
+
+class FrontendView(BaseModel):
+    """Public console representation combining manifest hints and computed asset URLs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: str | None = None
+    ui_mode: Literal["none", "esm"] = "none"
+    nav: list[FrontendNavItem] = Field(default_factory=list)
+    provides_themes: list[str] = Field(default_factory=list)
+    entry_url: str | None = None
+    style_url: str | None = None
 
 
 class PluginView(BaseModel):
@@ -31,7 +44,7 @@ class PluginView(BaseModel):
     dependencies: list[PluginDependency]
     capabilities: list[str]
     settings_schema: dict[str, JsonValue]
-    frontend: FrontendMetadata
+    frontend: FrontendView
     health: PluginHealth
 
 

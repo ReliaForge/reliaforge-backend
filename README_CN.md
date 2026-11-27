@@ -57,6 +57,7 @@ RELIAFORGE_PLUGIN_PATHS=./local-plugins reliaforge
 - `GET /api/v1/ready` — 启动就绪状态
 - `GET /api/v1/plugins` — 插件列表
 - `GET /api/v1/plugins/{plugin_id}` — 插件详情
+- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` — 插件前端静态资源
 - `POST /api/v1/plugins/{plugin_id}/start`
 - `POST /api/v1/plugins/{plugin_id}/stop`
 - `POST /api/v1/plugins/{plugin_id}/restart`

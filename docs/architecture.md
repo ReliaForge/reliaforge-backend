@@ -19,10 +19,13 @@ FastAPI application
 
 ## Discovery and dependency checks
 
-The manager reads all `manifest.json` files before importing Python code. It checks duplicate IDs,
-API versions, missing or incompatible dependencies, cycles, and duplicate capability names. Any
-validation error stops backend startup. After the complete graph passes, plugins are imported in
-dependency order.
+The manager reads all `manifest.json` files from configured directories and installed
+`reliaforge.plugins` entry points before importing Python code. It applies any `enabled_plugins`
+or `disabled_plugins` filters, then checks duplicate IDs, API versions, missing or incompatible
+dependencies, cycles, and duplicate capability names. Optional dependencies (`"optional": true`)
+are skipped when absent, enforce version checks and startup ordering when present, and do not
+block consumers or provider stop operations. Any validation error stops backend startup. After the
+complete graph passes, plugins are imported in dependency order.
 
 An import or constructor failure becomes a `load_error` record without the original exception text.
 Plugins that depend on it become `dependency_unavailable`. Unrelated plugins and the management API
@@ -36,9 +39,10 @@ stop hook releases its own clients, tasks, and other resources, including after 
 
 A plugin lists each shared service in `capabilities`, then registers it during initialization.
 Consumers request the service by name and validate it against their own runtime-checkable Python
-`Protocol`. Startup fails when a declared service is missing or a plugin registers an undeclared
-service. A consumer must declare the provider in `dependencies` before resolving its service;
-otherwise initialization fails with `UndeclaredDependencyError`.
+`Protocol` via `context.get_service(...)` or `context.try_get_service(...)`. Startup fails when a
+declared service is missing or a plugin registers an undeclared service. A consumer must declare
+the provider in `dependencies` before resolving its service; otherwise initialization fails with
+`UndeclaredDependencyError`.
 
 ## Settings
 

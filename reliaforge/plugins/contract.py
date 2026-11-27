@@ -47,21 +47,38 @@ class HealthStatus(StrEnum):
     STOPPED = "stopped"
 
 
+class FrontendNavItem(BaseModel):
+    """Navigation item declared by a plugin for the host console."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: str = Field(min_length=1, max_length=48)
+    label_zh: str | None = Field(default=None, min_length=1, max_length=48)
+    path: str = Field(default="", pattern=r"^(?:/[a-z0-9][a-z0-9_-]*)*$")
+    icon: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,40}$")
+    order: int = Field(default=100, ge=0, le=9999)
+    section: Literal["workspace", "operations", "platform"] = "workspace"
+
+
 class FrontendMetadata(BaseModel):
     """Optional hints consumed by a neutral management UI."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     category: str | None = None
+    ui_mode: Literal["none", "esm"] = "none"
+    nav: tuple[FrontendNavItem, ...] = ()
+    provides_themes: tuple[str, ...] = ()
 
 
 class PluginDependency(BaseModel):
-    """A required plugin and the accepted SemVer range."""
+    """A declared plugin dependency and the accepted SemVer range."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
     version: str = Field(min_length=1, max_length=100)
+    optional: bool = False
 
     @field_validator("version")
     @classmethod

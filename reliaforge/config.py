@@ -38,7 +38,12 @@ class AppSettings(BaseSettings):
     proxy_shared_secret: SecretStr | None = Field(default=None, repr=False)
     proxy_trusted_networks: list[str] = Field(default_factory=list)
     cors_origins: list[str] = Field(default_factory=list)
+    trusted_origins: list[str] = Field(default_factory=list)
     plugin_paths: str = ""
+    plugin_entry_points: bool = True
+    enabled_plugins: list[str] = Field(default_factory=list)
+    disabled_plugins: list[str] = Field(default_factory=list)
+    console_dir: str = ""
     plugin_operation_timeout_seconds: float = Field(default=10.0, gt=0, le=300)
     app_startup_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     shutdown_timeout_seconds: float = Field(default=10.0, gt=0, le=300)
@@ -55,7 +60,8 @@ class AppSettings(BaseSettings):
 
         self._validate_development_auth(bind_address.is_loopback)
         self._validate_proxy_auth()
-        self._validate_cors_origins()
+        self._validate_explicit_origins(self.cors_origins, "CORS")
+        self._validate_explicit_origins(self.trusted_origins, "trusted")
         return self
 
     def _validate_development_auth(self, is_loopback: bool) -> None:
@@ -92,11 +98,12 @@ class AppSettings(BaseSettings):
         if len(networks) != len(set(networks)):
             raise ValueError("proxy trusted networks must be unique")
 
-    def _validate_cors_origins(self) -> None:
-        for origin in self.cors_origins:
+    @staticmethod
+    def _validate_explicit_origins(origins: list[str], label: str) -> None:
+        for origin in origins:
             parsed = urlsplit(origin)
             if origin == "*":
-                raise ValueError("wildcard CORS origins are not allowed")
+                raise ValueError(f"wildcard {label} origins are not allowed")
             if (
                 parsed.scheme not in {"http", "https"}
                 or not parsed.netloc
@@ -106,7 +113,7 @@ class AppSettings(BaseSettings):
                 or parsed.query
                 or parsed.fragment
             ):
-                raise ValueError("CORS origins must be explicit HTTP origins")
+                raise ValueError(f"{label} origins must be explicit HTTP origins")
 
     def trusted_proxy_networks(self) -> tuple[IPv4Network | IPv6Network, ...]:
         """Return the validated direct-peer networks trusted to inject identity headers."""

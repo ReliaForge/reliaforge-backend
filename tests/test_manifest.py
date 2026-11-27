@@ -83,3 +83,50 @@ def test_manifest_rejects_removed_settings_route_and_icon_contracts() -> None:
         _manifest(frontend={"icon": "plug"})
     with pytest.raises(ValidationError):
         _manifest(frontend={"route": "https://example.com/plugins/alpha"})
+
+
+def test_manifest_supports_optional_dependency_and_esm_frontend_metadata() -> None:
+    manifest = _manifest(
+        dependencies=[{"id": "beta", "version": "^1.0.0", "optional": True}],
+        frontend={
+            "category": "Infrastructure",
+            "ui_mode": "esm",
+            "nav": [
+                {
+                    "label": "Pods",
+                    "label_zh": "容器组",
+                    "path": "/pods",
+                    "icon": "box",
+                    "order": 10,
+                    "section": "operations",
+                },
+                {
+                    "label": "Overview",
+                    "path": "",
+                },
+            ],
+            "provides_themes": ["homoshell-pc98"],
+        },
+    )
+    assert manifest.dependencies[0].optional is True
+    assert manifest.frontend.ui_mode == "esm"
+    assert manifest.frontend.nav[0].section == "operations"
+    assert manifest.frontend.nav[1].path == ""
+    assert manifest.frontend.provides_themes == ("homoshell-pc98",)
+
+
+def test_manifest_rejects_invalid_frontend_nav_or_computed_urls() -> None:
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"ui_mode": "schema"})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"entry_url": "/api/v1/plugins/alpha/ui/entry.js"})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"style_url": "/api/v1/plugins/alpha/ui/style.css"})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"nav": [{"label": "Bad", "path": "relative"}]})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"nav": [{"label": "Bad", "path": "/Upper"}]})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"nav": [{"label": "Bad", "icon": "bad_icon"}]})
+    with pytest.raises(ValidationError):
+        _manifest(frontend={"nav": [{"label": "Bad", "section": "unknown"}]})

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
+from typing import Annotated, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from reliaforge import __version__
 from reliaforge.api.models import (
@@ -15,7 +16,9 @@ from reliaforge.api.models import (
     PluginView,
     ReadinessResponse,
 )
-from reliaforge.auth import ManagementAuth
+from reliaforge.assets import media_type_for_path
+from reliaforge.auth import ManagementAuth, ManagementPrincipal, current_principal
+from reliaforge.config import AppSettings
 from reliaforge.logging import get_platform_logger
 from reliaforge.plugins.manager import (
     PluginManager,
@@ -27,18 +30,33 @@ from reliaforge.runtime import RuntimePhase, RuntimeState
 
 logger = get_platform_logger()
 
+_PRODUCTION_UI_EXTENSIONS = frozenset({".js", ".mjs", ".css", ".svg", ".woff2"})
+_DEV_UI_EXTENSIONS = _PRODUCTION_UI_EXTENSIONS | frozenset({".map"})
+
+
+class _LifecycleOperation(Protocol):
+    def __call__(self, plugin_id: str, *, actor: str = "system") -> Awaitable[PluginView]: ...
+
 
 def create_management_router(
     manager: PluginManager,
     management_auth: ManagementAuth,
     runtime_state: RuntimeState,
+    settings: AppSettings | None = None,
 ) -> APIRouter:
-    """Create the platform probes, status, catalog, and lifecycle routes."""
+    """Create the platform probes, status, catalog, lifecycle, and plugin UI routes."""
 
+    resolved_settings = settings or AppSettings(
+        environment="test",
+        host="127.0.0.1",
+        auth_mode="development",
+        plugin_entry_points=False,
+    )
     router = APIRouter(prefix="/api/v1", tags=["platform"])
     router.include_router(_create_probe_router(runtime_state))
     router.include_router(_create_catalog_router(manager))
     router.include_router(_create_lifecycle_router(manager, management_auth))
+    router.include_router(_create_ui_router(manager, management_auth, resolved_settings))
     return router
 
 
@@ -103,34 +121,95 @@ def _create_lifecycle_router(
         response_model=PluginView,
         dependencies=[Depends(management_auth)],
     )
-    async def start_plugin(plugin_id: str) -> PluginView:
-        return await _run_operation(manager.start_plugin, plugin_id)
+    async def start_plugin(
+        plugin_id: str,
+        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+    ) -> PluginView:
+        return await _run_operation(manager.start_plugin, plugin_id, principal.identity)
 
     @router.post(
         "/plugins/{plugin_id}/stop",
         response_model=PluginView,
         dependencies=[Depends(management_auth)],
     )
-    async def stop_plugin(plugin_id: str) -> PluginView:
-        return await _run_operation(manager.stop_plugin, plugin_id)
+    async def stop_plugin(
+        plugin_id: str,
+        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+    ) -> PluginView:
+        return await _run_operation(manager.stop_plugin, plugin_id, principal.identity)
 
     @router.post(
         "/plugins/{plugin_id}/restart",
         response_model=PluginView,
         dependencies=[Depends(management_auth)],
     )
-    async def restart_plugin(plugin_id: str) -> PluginView:
-        return await _run_operation(manager.restart_plugin, plugin_id)
+    async def restart_plugin(
+        plugin_id: str,
+        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+    ) -> PluginView:
+        return await _run_operation(manager.restart_plugin, plugin_id, principal.identity)
+
+    return router
+
+
+def _create_ui_router(
+    manager: PluginManager,
+    management_auth: ManagementAuth,
+    settings: AppSettings,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.get(
+        "/plugins/{plugin_id}/ui/{asset_path:path}",
+        dependencies=[Depends(management_auth)],
+        responses={status.HTTP_404_NOT_FOUND: {"description": "Plugin or UI asset not found"}},
+    )
+    async def get_plugin_ui_asset(
+        plugin_id: str,
+        asset_path: str,
+        v: str | None = None,
+    ) -> FileResponse:
+        try:
+            resolved = manager.resolve_ui_asset(plugin_id, asset_path)
+        except PluginNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        if resolved is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="UI asset not found")
+
+        resolved_path, digest = resolved
+        suffix = resolved_path.suffix.lower()
+        allowed_extensions = (
+            _PRODUCTION_UI_EXTENSIONS
+            if settings.environment == "production"
+            else _DEV_UI_EXTENSIONS
+        )
+        if suffix not in allowed_extensions:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="UI asset not found")
+
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if settings.environment == "production" and v == digest
+            else "no-cache"
+        )
+        return FileResponse(
+            path=resolved_path,
+            media_type=media_type_for_path(resolved_path),
+            headers={
+                "Cache-Control": cache_control,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     return router
 
 
 async def _run_operation(
-    operation: Callable[[str], Awaitable[PluginView]],
+    operation: _LifecycleOperation,
     plugin_id: str,
+    actor: str,
 ) -> PluginView:
     try:
-        return await operation(plugin_id)
+        return await operation(plugin_id, actor=actor)
     except PluginNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PluginOperationTimeoutError as exc:

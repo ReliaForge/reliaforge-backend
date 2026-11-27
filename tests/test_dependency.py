@@ -8,7 +8,7 @@ from reliaforge.plugins.dependency import DependencyResolver, PluginDependencyEr
 
 def _manifest(
     plugin_id: str,
-    dependencies: list[tuple[str, str]] | None = None,
+    dependencies: list[tuple[str, str] | tuple[str, str, bool]] | None = None,
     version: str = "1.0.0",
 ) -> PluginManifest:
     return PluginManifest.model_validate(
@@ -20,8 +20,12 @@ def _manifest(
             "api_version": "v1",
             "entrypoint": "plugin:Plugin",
             "dependencies": [
-                {"id": dependency_id, "version": version_range}
-                for dependency_id, version_range in dependencies or []
+                {
+                    "id": item[0],
+                    "version": item[1],
+                    "optional": item[2] if len(item) == 3 else False,
+                }
+                for item in dependencies or []
             ],
             "capabilities": [],
             "frontend": {},
@@ -63,3 +67,27 @@ def test_resolver_version_mismatch_raises_before_startup() -> None:
                 _manifest("consumer", [("provider", "^1.0.0")]),
             ]
         )
+
+
+def test_resolver_optional_dependency_semantics() -> None:
+    assert DependencyResolver().resolve(
+        [_manifest("alpha", [("missing_opt", "^1.0.0", True)])]
+    ) == ("alpha",)
+
+    assert DependencyResolver().resolve(
+        [
+            _manifest("consumer", [("provider", "^1.0.0", True)]),
+            _manifest("provider", version="1.2.0"),
+        ]
+    ) == ("provider", "consumer")
+
+    with pytest.raises(PluginDependencyError, match="version mismatch"):
+        DependencyResolver().resolve(
+            [
+                _manifest("provider", version="2.0.0"),
+                _manifest("consumer", [("provider", "^1.0.0", True)]),
+            ]
+        )
+
+    with pytest.raises(PluginDependencyError, match="depends on itself"):
+        DependencyResolver().resolve([_manifest("alpha", [("alpha", "^1.0.0", True)])])

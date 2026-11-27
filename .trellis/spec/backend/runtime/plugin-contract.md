@@ -23,7 +23,10 @@ consistent with the contract.
 - Declare identity, SemVer, `api_version`, entry point, dependencies, capabilities, and optional
   frontend category in `manifest.json`.
 - Plugin IDs use lowercase snake case. Capabilities use unique dotted public names.
-- Dependencies are `{ "id": string, "version": semver-range }` objects.
+- Dependencies are `{ "id": string, "version": semver-range, "optional"?: bool }` objects.
+- `frontend` supports `category`, `ui_mode` (`"none"` or `"esm"`), `nav`, and `provides_themes`;
+  computed `entry_url` and `style_url` live exclusively on API `FrontendView` and are never read
+  from the manifest.
 - Do not place settings schema, lifecycle actions, arbitrary routes, or service implementation
   versions in the manifest.
 - Validate the complete manifest set before importing any plugin module. A failed branch must not

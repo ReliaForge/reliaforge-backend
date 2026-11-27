@@ -237,15 +237,15 @@ not use them as a job queue.
 ## Routes and shared services
 
 ReliaForge mounts each router below `/api/v1/plugins/{plugin_id}`. Keep business logic in the
-service and HTTP validation in the router. The root-relative `/start`, `/stop`, and `/restart`
-paths are reserved for plugin lifecycle operations.
+service and HTTP validation in the router. The root-relative `/start`, `/stop`, `/restart` paths and
+the `/ui` prefix are reserved for platform lifecycle operations and plugin UI bundle assets.
 
-Cross-origin development requests support `GET` and `POST`. Deploy the frontend and backend on the
-same origin when a plugin route needs another HTTP method.
+Cross-origin development requests support `GET`, `POST`, `PUT`, `PATCH`, and `DELETE`.
 
-To use another plugin's shared Python service, first declare its provider in `dependencies`. Then
-define the interface you need and ask the context for the named service. The platform rejects a
-lookup whose provider is not a declared dependency:
+To use another plugin's shared Python service, first declare its provider in `dependencies` (with
+`"optional": true` if the consumer can run without it). Then define the interface you need and ask
+the context for the named service (`get_service` for required services, or `try_get_service` when
+optional). The platform rejects a lookup whose provider is not a declared dependency:
 
 ```python
 from typing import Protocol, runtime_checkable

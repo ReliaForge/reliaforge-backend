@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -13,12 +14,15 @@ from fastapi import APIRouter
 
 from reliaforge import __version__
 from reliaforge.api.models import (
+    FrontendView,
     PlatformStatusResponse,
     PluginCounts,
     PluginListResponse,
     PluginView,
 )
-from reliaforge.events import EventBus
+from reliaforge.assets import resolve_safe_file
+from reliaforge.events import EventBus, PluginEvent
+from reliaforge.logging import get_platform_logger
 from reliaforge.plugins.context import PluginContext
 from reliaforge.plugins.contract import (
     BasePlugin,
@@ -39,6 +43,8 @@ from reliaforge.plugins.settings import (
 from reliaforge.services import ServiceContainer
 
 RESERVED_PLUGIN_PATHS = frozenset({"/start", "/stop", "/restart"})
+RESERVED_PLUGIN_PREFIXES = frozenset({"/ui"})
+LIFECYCLE_EVENT_TOPIC = "platform.plugin.lifecycle"
 
 
 class PluginNotFoundError(LookupError):
@@ -74,32 +80,67 @@ class PluginManager:
         plugin_roots: Iterable[Path],
         operation_timeout_seconds: float,
         event_handler_timeout_seconds: float,
+        *,
+        enabled_plugins: Iterable[str] = (),
+        disabled_plugins: Iterable[str] = (),
     ) -> None:
-        self._plugin_roots = tuple(plugin_roots)
+        self._plugin_roots = self._deduplicate_roots(plugin_roots)
         self._operation_timeout_seconds = operation_timeout_seconds
+        self._enabled_plugins = frozenset(item.strip() for item in enabled_plugins if item.strip())
+        self._disabled_plugins = frozenset(
+            item.strip() for item in disabled_plugins if item.strip()
+        )
         self._loader = PluginLoader()
         self._resolver = DependencyResolver()
         self._services = ServiceContainer()
         self._events = EventBus(event_handler_timeout_seconds)
+        self._logger = get_platform_logger()
         self._candidates: dict[str, PluginCandidate] = {}
         self._records: dict[str, PluginRecord] = {}
         self._startup_order: tuple[str, ...] = ()
+        self._asset_hash_cache: dict[Path, tuple[int, int, str]] = {}
         self._operation_lock = asyncio.Lock()
         self._discovered = False
         self._validated = False
 
+    @staticmethod
+    def _deduplicate_roots(plugin_roots: Iterable[Path]) -> tuple[Path, ...]:
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for root in plugin_roots:
+            resolved = root.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(root)
+        return tuple(roots)
+
     def discover(self) -> None:
-        """Discover all configured roots once and reject duplicate IDs."""
+        """Discover all configured roots once, reject duplicate IDs, and apply filters."""
 
         if self._discovered:
             raise PluginOperationError("plugin discovery can only run once")
         self._discovered = True
+        discovered: dict[str, PluginCandidate] = {}
         for root in self._plugin_roots:
             for candidate in self._loader.discover_root(root):
                 plugin_id = candidate.manifest.id
-                if plugin_id in self._candidates:
+                if plugin_id in discovered:
                     raise PluginOperationError(f"duplicate plugin id: {plugin_id}")
-                self._candidates[plugin_id] = candidate
+                discovered[plugin_id] = candidate
+
+        if self._enabled_plugins:
+            discovered = {
+                plugin_id: candidate
+                for plugin_id, candidate in discovered.items()
+                if plugin_id in self._enabled_plugins
+            }
+        if self._disabled_plugins:
+            discovered = {
+                plugin_id: candidate
+                for plugin_id, candidate in discovered.items()
+                if plugin_id not in self._disabled_plugins
+            }
+        self._candidates = discovered
 
     def validate(self) -> None:
         """Validate the static graph, then isolate individual code-load failures."""
@@ -120,7 +161,7 @@ class PluginManager:
             unavailable = [
                 dependency.id
                 for dependency in record.manifest.dependencies
-                if records[dependency.id].instance is None
+                if not dependency.optional and records[dependency.id].instance is None
             ]
             if unavailable:
                 record.error_reason = "dependency_unavailable"
@@ -195,54 +236,131 @@ class PluginManager:
         finally:
             self._operation_lock.release()
 
-    async def start_plugin(self, plugin_id: str) -> PluginView:
-        """Start one plugin after checking all of its dependencies."""
+    async def start_plugin(self, plugin_id: str, *, actor: str = "system") -> PluginView:
+        """Start one plugin after checking all required dependencies."""
 
-        deadline = asyncio.get_running_loop().time() + self._operation_timeout_seconds
-        await self._acquire_operation_lock(deadline)
-        try:
-            await self._start_plugin(plugin_id, deadline)
-            return self.get_view(plugin_id)
-        finally:
-            self._operation_lock.release()
+        return await self._run_audited_lifecycle(
+            plugin_id,
+            action=PluginAction.START,
+            actor=actor,
+            operation=lambda deadline: self._start_plugin(plugin_id, deadline),
+        )
 
-    async def stop_plugin(self, plugin_id: str) -> PluginView:
-        """Stop one plugin unless an active dependent still needs it."""
+    async def stop_plugin(self, plugin_id: str, *, actor: str = "system") -> PluginView:
+        """Stop one plugin unless an active required dependent still needs it."""
 
-        deadline = asyncio.get_running_loop().time() + self._operation_timeout_seconds
-        await self._acquire_operation_lock(deadline)
-        try:
-            plugin = self._get_runtime_plugin(plugin_id)
-            active_dependents = self._active_dependents(plugin_id)
-            if active_dependents:
-                joined = ", ".join(active_dependents)
-                raise PluginOperationError(f"active dependents prevent stop: {joined}")
-            async with asyncio.timeout(self._remaining_seconds(deadline)):
-                if not await plugin.stop():
-                    raise PluginOperationError(f"plugin stop failed: {plugin_id}")
-            return self.get_view(plugin_id)
-        finally:
-            self._operation_lock.release()
+        return await self._run_audited_lifecycle(
+            plugin_id,
+            action=PluginAction.STOP,
+            actor=actor,
+            operation=lambda deadline: self._stop_plugin_locked(plugin_id, deadline),
+        )
 
-    async def restart_plugin(self, plugin_id: str) -> PluginView:
+    async def restart_plugin(self, plugin_id: str, *, actor: str = "system") -> PluginView:
         """Stop, reinitialize, and restart one plugin without reloading its code."""
 
+        return await self._run_audited_lifecycle(
+            plugin_id,
+            action=PluginAction.RESTART,
+            actor=actor,
+            operation=lambda deadline: self._restart_plugin_locked(plugin_id, deadline),
+        )
+
+    async def _run_audited_lifecycle(
+        self,
+        plugin_id: str,
+        *,
+        action: PluginAction,
+        actor: str,
+        operation: Callable[[float], Awaitable[None]],
+    ) -> PluginView:
         deadline = asyncio.get_running_loop().time() + self._operation_timeout_seconds
-        await self._acquire_operation_lock(deadline)
+        outcome = "failed"
+        lock_acquired = False
+        cancelled = False
         try:
-            plugin = self._get_runtime_plugin(plugin_id)
-            active_dependents = self._active_dependents(plugin_id)
-            if active_dependents:
-                joined = ", ".join(active_dependents)
-                raise PluginOperationError(f"active dependents prevent restart: {joined}")
-            async with asyncio.timeout(self._remaining_seconds(deadline)):
-                if plugin.state not in {PluginState.STOPPED, PluginState.VALIDATED}:
-                    if not await plugin.stop():
-                        raise PluginOperationError(f"plugin stop failed: {plugin_id}")
-            await self._start_plugin(plugin_id, deadline)
-            return self.get_view(plugin_id)
+            await self._acquire_operation_lock(deadline)
+            lock_acquired = True
+            await operation(deadline)
+            view = self.get_view(plugin_id)
+            outcome = "succeeded"
+            return view
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            self._operation_lock.release()
+            if lock_acquired:
+                self._operation_lock.release()
+            state_value = self._safe_state_value(plugin_id)
+            if not cancelled:
+                await self._record_lifecycle_audit(
+                    action=action.value,
+                    plugin_id=plugin_id,
+                    actor=actor,
+                    outcome=outcome,
+                    state_value=state_value,
+                )
+
+    async def _stop_plugin_locked(self, plugin_id: str, deadline: float) -> None:
+        plugin = self._get_runtime_plugin(plugin_id)
+        active_dependents = self._active_dependents(plugin_id)
+        if active_dependents:
+            joined = ", ".join(active_dependents)
+            raise PluginOperationError(f"active dependents prevent stop: {joined}")
+        async with asyncio.timeout(self._remaining_seconds(deadline)):
+            if not await plugin.stop():
+                raise PluginOperationError(f"plugin stop failed: {plugin_id}")
+
+    async def _restart_plugin_locked(self, plugin_id: str, deadline: float) -> None:
+        plugin = self._get_runtime_plugin(plugin_id)
+        active_dependents = self._active_dependents(plugin_id)
+        if active_dependents:
+            joined = ", ".join(active_dependents)
+            raise PluginOperationError(f"active dependents prevent restart: {joined}")
+        async with asyncio.timeout(self._remaining_seconds(deadline)):
+            if plugin.state not in {PluginState.STOPPED, PluginState.VALIDATED}:
+                if not await plugin.stop():
+                    raise PluginOperationError(f"plugin stop failed: {plugin_id}")
+        await self._start_plugin(plugin_id, deadline)
+
+    async def _record_lifecycle_audit(
+        self,
+        *,
+        action: str,
+        plugin_id: str,
+        actor: str,
+        outcome: str,
+        state_value: str,
+    ) -> None:
+        self._logger.info(
+            "plugin lifecycle audit action=%s plugin_id=%s actor=%s outcome=%s state=%s",
+            action,
+            plugin_id,
+            actor,
+            outcome,
+            state_value,
+        )
+        await self._events.publish(
+            PluginEvent(
+                topic=LIFECYCLE_EVENT_TOPIC,
+                plugin_id="platform",
+                payload={
+                    "actor": actor,
+                    "plugin_id": plugin_id,
+                    "action": action,
+                    "outcome": outcome,
+                    "state": state_value,
+                },
+            )
+        )
+
+    def _safe_state_value(self, plugin_id: str) -> str:
+        record = self._records.get(plugin_id)
+        if record is None:
+            return "unknown"
+        if record.instance is None:
+            return PluginState.ERROR.value
+        return record.instance.state.value
 
     def list_views(self) -> PluginListResponse:
         """Return a deterministic catalog, including isolated failure records."""
@@ -278,8 +396,61 @@ class PluginManager:
             dependencies=list(manifest.dependencies),
             capabilities=list(manifest.capabilities),
             settings_schema=settings_schema,
-            frontend=manifest.frontend,
+            frontend=self._build_frontend_view(record),
             health=health,
+        )
+
+    def resolve_ui_asset(self, plugin_id: str, asset_path: str) -> tuple[Path, str] | None:
+        """Safely resolve a static UI asset under <plugin_dir>/ui/dist and hash it."""
+
+        record = self._get_record(plugin_id)
+        if record.manifest.frontend.ui_mode != "esm":
+            return None
+        try:
+            source_root = record.candidate.source_dir.resolve()
+            dist_root = (source_root / "ui" / "dist").resolve()
+            if not dist_root.is_relative_to(source_root):
+                return None
+            resolved = resolve_safe_file(dist_root, asset_path)
+            if resolved is None:
+                return None
+            return resolved, self._hash_asset_file(resolved)
+        except OSError:
+            return None
+
+    def _hash_asset_file(self, resolved: Path) -> str:
+        stat_result = resolved.stat()
+        key = (stat_result.st_mtime_ns, stat_result.st_size)
+        cached = self._asset_hash_cache.get(resolved)
+        if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+            return cached[2]
+        hasher = hashlib.sha256()
+        with resolved.open("rb") as handle:
+            while chunk := handle.read(65536):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()[:12]
+        self._asset_hash_cache[resolved] = (key[0], key[1], digest)
+        return digest
+
+    def _build_frontend_view(self, record: PluginRecord) -> FrontendView:
+        frontend = record.manifest.frontend
+        entry_url: str | None = None
+        style_url: str | None = None
+        if frontend.ui_mode == "esm":
+            plugin_id = record.manifest.id
+            entry_asset = self.resolve_ui_asset(plugin_id, "entry.js")
+            if entry_asset is not None:
+                entry_url = f"/api/v1/plugins/{plugin_id}/ui/entry.js?v={entry_asset[1]}"
+            style_asset = self.resolve_ui_asset(plugin_id, "style.css")
+            if style_asset is not None:
+                style_url = f"/api/v1/plugins/{plugin_id}/ui/style.css?v={style_asset[1]}"
+        return FrontendView(
+            category=frontend.category,
+            ui_mode=frontend.ui_mode,
+            nav=list(frontend.nav),
+            provides_themes=list(frontend.provides_themes),
+            entry_url=entry_url,
+            style_url=style_url,
         )
 
     def platform_status(self) -> PlatformStatusResponse:
@@ -424,6 +595,8 @@ class PluginManager:
     def _missing_running_dependencies(self, plugin: BasePlugin) -> list[str]:
         missing: list[str] = []
         for dependency in plugin.manifest.dependencies:
+            if dependency.optional:
+                continue
             provider = self._get_record(dependency.id).instance
             if provider is None or provider.state is not PluginState.RUNNING:
                 missing.append(dependency.id)
@@ -462,12 +635,25 @@ class PluginManager:
     def _has_reserved_route(router: APIRouter | None) -> bool:
         if router is None:
             return False
-        reserved_variants = tuple(
-            path
-            for reserved_path in RESERVED_PLUGIN_PATHS
-            for path in (reserved_path, f"{reserved_path}/")
+        reserved_variants = (
+            *(
+                path
+                for reserved_path in RESERVED_PLUGIN_PATHS
+                for path in (reserved_path, f"{reserved_path}/")
+            ),
+            *(
+                path
+                for prefix in RESERVED_PLUGIN_PREFIXES
+                for path in (prefix, f"{prefix}/", f"{prefix}/entry.js")
+            ),
         )
         for route in router.routes:
+            route_path = getattr(route, "path", None)
+            if isinstance(route_path, str) and any(
+                route_path == prefix or route_path.startswith(f"{prefix}/")
+                for prefix in RESERVED_PLUGIN_PREFIXES
+            ):
+                return True
             path_regex = getattr(route, "path_regex", None)
             if isinstance(path_regex, re.Pattern) and any(
                 path_regex.fullmatch(path) is not None for path in reserved_variants
@@ -480,7 +666,10 @@ class PluginManager:
             record.manifest.id
             for record in self._records.values()
             if record.instance is not None
-            and any(dependency.id == plugin_id for dependency in record.manifest.dependencies)
+            and any(
+                dependency.id == plugin_id and not dependency.optional
+                for dependency in record.manifest.dependencies
+            )
             and record.instance.state is PluginState.RUNNING
         )
 

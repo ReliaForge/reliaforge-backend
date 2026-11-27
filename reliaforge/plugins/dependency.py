@@ -20,28 +20,7 @@ class DependencyResolver:
         """Validate dependencies and return dependency-first plugin IDs."""
 
         by_id = {manifest.id: manifest for manifest in manifests}
-        graph: dict[str, list[str]] = defaultdict(list)
-        indegree = {plugin_id: 0 for plugin_id in by_id}
-
-        for plugin_id, manifest in by_id.items():
-            for dependency in manifest.dependencies:
-                dependency_id = dependency.id
-                if dependency_id == plugin_id:
-                    raise PluginDependencyError(f"plugin depends on itself: {plugin_id}")
-                if dependency_id not in by_id:
-                    raise PluginDependencyError(
-                        f"missing dependency for {plugin_id}: {dependency_id}"
-                    )
-                provider = by_id[dependency_id]
-                if not dependency.accepts(provider.version):
-                    raise PluginDependencyError(
-                        "dependency version mismatch for "
-                        f"{plugin_id}: {dependency_id} {dependency.version} "
-                        f"does not accept {provider.version}"
-                    )
-                graph[dependency_id].append(plugin_id)
-                indegree[plugin_id] += 1
-
+        graph, indegree = self._build_graph(by_id)
         queue = [plugin_id for plugin_id, count in indegree.items() if count == 0]
         heapq.heapify(queue)
         result: list[str] = []
@@ -57,3 +36,32 @@ class DependencyResolver:
             cyclic = sorted(plugin_id for plugin_id, count in indegree.items() if count > 0)
             raise PluginDependencyError(f"dependency cycle detected: {', '.join(cyclic)}")
         return tuple(result)
+
+    @staticmethod
+    def _build_graph(
+        by_id: dict[str, PluginManifest],
+    ) -> tuple[dict[str, list[str]], dict[str, int]]:
+        graph: dict[str, list[str]] = defaultdict(list)
+        indegree = {plugin_id: 0 for plugin_id in by_id}
+
+        for plugin_id, manifest in by_id.items():
+            for dependency in manifest.dependencies:
+                dependency_id = dependency.id
+                if dependency_id == plugin_id:
+                    raise PluginDependencyError(f"plugin depends on itself: {plugin_id}")
+                provider = by_id.get(dependency_id)
+                if provider is None:
+                    if dependency.optional:
+                        continue
+                    raise PluginDependencyError(
+                        f"missing dependency for {plugin_id}: {dependency_id}"
+                    )
+                if not dependency.accepts(provider.version):
+                    raise PluginDependencyError(
+                        "dependency version mismatch for "
+                        f"{plugin_id}: {dependency_id} {dependency.version} "
+                        f"does not accept {provider.version}"
+                    )
+                graph[dependency_id].append(plugin_id)
+                indegree[plugin_id] += 1
+        return graph, indegree

@@ -13,4 +13,5 @@ def test_settings() -> AppSettings:
         environment="test",
         host="127.0.0.1",
         auth_mode="development",
+        plugin_entry_points=False,
     )

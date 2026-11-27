@@ -11,9 +11,13 @@ authentication; manifests cannot override it.
 
 - Keep public read-only probes, status, catalog, and detail free of repair writes or dependency
   probes.
-- Mount plugin-owned routes and lifecycle writes behind the same management authentication
-  dependency.
-- Reserve plugin-root `/start`, `/stop`, and `/restart` paths for the platform manager.
+- Mount plugin-owned routes, lifecycle writes, and plugin UI bundle routes behind the same
+  `HTTPConnection` management authentication dependency (`current_principal` exposes the
+  authenticated `ManagementPrincipal`).
+- Reserve plugin-root `/start`, `/stop`, `/restart` paths and the `/ui` prefix for the platform
+  manager and static asset serving.
+- Enforce Origin and `Sec-Fetch-Site: cross-site` CSRF protection for WebSocket handshakes and
+  non-safe HTTP methods in both development and proxy modes.
 - Use Pydantic v2 models with `extra="forbid"` for stable public response shapes.
 - Return secret-safe stable errors. Do not expose raw import, validation, configuration, or plugin
   exception text.

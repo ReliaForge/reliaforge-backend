@@ -19,8 +19,14 @@ ReliaForge 使用带 `RELIAFORGE_` 前缀的环境变量。`.env.example` 包含
 ## 配置浏览器访问
 
 `RELIAFORGE_CORS_ORIGINS` 列出允许浏览器访问的来源，使用 JSON 数组，每项包含协议、主机和端口。`.env.example` 已允许本地前端
-`http://127.0.0.1:5530`。空列表会关闭跨域访问，通配符来源会被拒绝。带 `Origin` 请求头的
-浏览器管理请求必须来自后端来源或该列表。
+`http://127.0.0.1:5530`。空列表会关闭跨域访问，通配符来源会被拒绝。`RELIAFORGE_TRUSTED_ORIGINS`
+可补充允许用于 CSRF 校验的精确来源（不额外附加 CORS 响应头）。写请求（`POST`、`PUT`、`PATCH`、
+`DELETE`）和 WebSocket 握手会拒绝 `Sec-Fetch-Site: cross-site`，且要求带有的 `Origin` 请求头
+匹配 `RELIAFORGE_CORS_ORIGINS`、`RELIAFORGE_TRUSTED_ORIGINS` 或请求的 `Host`。
+
+将 `RELIAFORGE_CONSOLE_DIR` 指向包含 `index.html` 的控制台构建目录时，后端进程会直接托管控制台
+静态文件与非 `/api` 前端路由。`RELIAFORGE_PLUGIN_ENTRY_POINTS`、`RELIAFORGE_ENABLED_PLUGINS` 和
+`RELIAFORGE_DISABLED_PLUGINS` 用于控制包 entry point 发现与启用插件列表。
 
 ## 配置生产认证
 
