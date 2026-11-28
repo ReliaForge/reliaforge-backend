@@ -12,7 +12,7 @@ or a runbook service can use the same platform facilities.
 This repository includes the backend, two safe example plugins, and a command that generates a new
 plugin. The optional web console lives in
 [`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend). See the
-[project documentation](https://reliaforge.dev/) or open the
+[project documentation](https://docs.reliaforge.dev/) or open the
 [read-only demo](https://demo.reliaforge.dev/).
 
 ## Quick start
