@@ -2,19 +2,13 @@
 
 [English](README.md)
 
-ReliaForge 是插件式运维平台。本仓库的后端在一个 FastAPI 进程中托管开发者提供的 Python
-服务插件，负责加载插件、检查依赖、读取配置、报告健康状态，并提供经过认证的启停操作。
+基于 FastAPI 的单进程插件运行时，负责加载 Python 运维插件、按依赖顺序初始化、解析环境变量配置、输出健康快照、校验反向代理鉴权，并提供插件启停接口。
 
-每个插件自行定义业务逻辑和 HTTP API。查询服务、后台采集服务或 Runbook 服务都可以接入
-同一个平台。
-
-本仓库包含后端、两个安全示例插件，以及生成新插件的命令。可选的 Web 控制台位于
-[`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend)。可以查看
-[项目文档](https://docs.reliaforge.dev/zh/)，也可以打开[只读在线演示](https://demo.reliaforge.dev/?lang=zh)。
+内置两个最小示例插件（`demo`、`runbook`）以及脚手架命令 `reliaforge-scaffold`。可搭配 [`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend) 与 [`reliaforge-plugins`](https://github.com/ReliaForge/reliaforge-plugins) 使用，详见[在线文档](https://docs.reliaforge.dev/zh/)。
 
 ## 快速开始
 
-需要 Python 3.11 或更高版本。
+需要 Python 3.11+。
 
 ```bash
 python -m venv .venv
@@ -25,10 +19,9 @@ cp .env.example .env
 reliaforge
 ```
 
-Windows PowerShell 请使用 `.venv\Scripts\Activate.ps1` 激活环境。服务器默认监听
-`127.0.0.1:8000`。
+Windows PowerShell 使用 `.venv\Scripts\Activate.ps1` 激活虚拟环境。默认监听 `127.0.0.1:8000`。
 
-检查后端和内置插件：
+验证本地接口：
 
 ```bash
 curl http://127.0.0.1:8000/api/v1/status
@@ -37,8 +30,7 @@ curl http://127.0.0.1:8000/api/v1/plugins/demo/greeting
 curl http://127.0.0.1:8000/api/v1/plugins/runbook/preview
 ```
 
-复制得到的 `.env` 已经允许前端开发地址 `http://127.0.0.1:5530`。需要覆盖本地配置时，
-编辑这个不受 Git 跟踪的文件。
+`.env.example` 已默认放行前端本地开发地址 `http://127.0.0.1:5530`。
 
 ## 创建插件
 
@@ -47,24 +39,21 @@ reliaforge-scaffold sample_tool --destination ./local-plugins
 RELIAFORGE_PLUGIN_PATHS=./local-plugins reliaforge
 ```
 
-生成的插件包含说明文件、配置、启停钩子、服务、API 路由和测试。接下来请阅读
-[插件开发指南](docs/zh/plugin-development.md)。
+脚手架会生成 `manifest.json`、Pydantic 配置类、启停钩子、FastAPI 路由和单测文件。详见[插件开发指南](docs/zh/plugin-development.md)。
 
 ## 主要 API
 
-- `GET /api/v1/status` — 后端和插件摘要
-- `GET /api/v1/live` — 进程存活状态
-- `GET /api/v1/ready` — 启动就绪状态
-- `GET /api/v1/plugins` — 插件列表
-- `GET /api/v1/plugins/{plugin_id}` — 插件详情
-- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` — 插件前端静态资源
+- `GET /api/v1/status` - 后端与插件状态摘要
+- `GET /api/v1/live` - 存活探针
+- `GET /api/v1/ready` - 就绪探针
+- `GET /api/v1/plugins` - 插件列表
+- `GET /api/v1/plugins/{plugin_id}` - 插件详情
+- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` - 插件前端 ESM 资源
 - `POST /api/v1/plugins/{plugin_id}/start`
 - `POST /api/v1/plugins/{plugin_id}/stop`
 - `POST /api/v1/plugins/{plugin_id}/restart`
 
-状态和插件列表接口只读。插件路由和启停操作使用管理认证。本地开发只有绑定回环地址时才能允许
-匿名管理；生产环境使用可信反向代理、操作者身份请求头、共享密钥和可信对端网络。配置方法见
-[开发](docs/zh/development.md)，状态和故障行为见[架构](docs/zh/architecture.md)。
+探针和插件列表只读；插件业务路由和启停接口需要操作者认证（本地仅在回环地址允许免认证开发模式，生产环境走可信反向代理加共享密钥）。详见[开发说明](docs/zh/development.md)与[架构说明](docs/zh/architecture.md)。
 
 ## 验证
 
@@ -84,4 +73,4 @@ uv run pip-audit --strict --requirement audit-requirements.txt
 uv run python scripts/check_open_source_hygiene.py .
 ```
 
-ReliaForge 采用 [MIT License](LICENSE)。
+MIT License，详见 [LICENSE](LICENSE)。

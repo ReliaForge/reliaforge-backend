@@ -2,22 +2,13 @@
 
 [简体中文](README_CN.md)
 
-ReliaForge is a plugin-based operations platform. This backend hosts developers' Python services
-as plugins in one FastAPI process. It loads plugins, checks dependencies, reads configuration,
-reports health, and provides authenticated start, stop, and restart operations.
+FastAPI runtime that loads Python ops plugins in one process, handles dependency ordering, config parsing, health snapshots, proxy authentication, and start/stop/restart controls.
 
-Each plugin defines its own business logic and HTTP API. A query service, a background collector,
-or a runbook service can use the same platform facilities.
-
-This repository includes the backend, two safe example plugins, and a command that generates a new
-plugin. The optional web console lives in
-[`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend). See the
-[project documentation](https://docs.reliaforge.dev/) or open the
-[read-only demo](https://demo.reliaforge.dev/).
+Includes two minimal example plugins (`demo`, `runbook`) and the `reliaforge-scaffold` CLI. Pair it with [`reliaforge-frontend`](https://github.com/ReliaForge/reliaforge-frontend) and [`reliaforge-plugins`](https://github.com/ReliaForge/reliaforge-plugins), or read the [documentation](https://docs.reliaforge.dev/).
 
 ## Quick start
 
-You need Python 3.11 or newer.
+Requires Python 3.11+.
 
 ```bash
 python -m venv .venv
@@ -28,10 +19,9 @@ cp .env.example .env
 reliaforge
 ```
 
-On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. The server listens on
-`127.0.0.1:8000` by default.
+On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. Default bind address is `127.0.0.1:8000`.
 
-Check the backend and bundled plugins:
+Test the local server:
 
 ```bash
 curl http://127.0.0.1:8000/api/v1/status
@@ -40,8 +30,7 @@ curl http://127.0.0.1:8000/api/v1/plugins/demo/greeting
 curl http://127.0.0.1:8000/api/v1/plugins/runbook/preview
 ```
 
-The copied `.env` allows the frontend development origin at `http://127.0.0.1:5530`.
-Edit this untracked file when you need local overrides.
+`.env.example` preconfigures CORS for local frontend dev on `http://127.0.0.1:5530`.
 
 ## Create a plugin
 
@@ -50,26 +39,21 @@ reliaforge-scaffold sample_tool --destination ./local-plugins
 RELIAFORGE_PLUGIN_PATHS=./local-plugins reliaforge
 ```
 
-The generated plugin includes metadata, settings, lifecycle hooks, a service, an API router, and a
-test. Continue with the [plugin development guide](docs/plugin-development.md).
+Generates `manifest.json`, Pydantic settings, lifecycle hooks, a FastAPI router, and a pytest file. See [Plugin development](docs/plugin-development.md).
 
 ## Main API endpoints
 
-- `GET /api/v1/status` — backend and plugin summary
-- `GET /api/v1/live` — process liveness
-- `GET /api/v1/ready` — startup readiness
-- `GET /api/v1/plugins` — plugin list
-- `GET /api/v1/plugins/{plugin_id}` — plugin detail
-- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` — plugin UI bundle assets
+- `GET /api/v1/status` - backend and plugin summary
+- `GET /api/v1/live` - liveness probe
+- `GET /api/v1/ready` - readiness probe
+- `GET /api/v1/plugins` - plugin list
+- `GET /api/v1/plugins/{plugin_id}` - plugin detail
+- `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` - plugin ESM assets
 - `POST /api/v1/plugins/{plugin_id}/start`
 - `POST /api/v1/plugins/{plugin_id}/stop`
 - `POST /api/v1/plugins/{plugin_id}/restart`
 
-Status and catalog endpoints are read-only. Plugin routes and lifecycle operations use management
-authentication. Local development can allow anonymous management only on a loopback address.
-Production uses a trusted reverse proxy, operator identity header, shared secret, and trusted peer
-network. See [Development](docs/development.md) for configuration and
-[Architecture](docs/architecture.md) for state and failure behavior.
+Probe and catalog routes are read-only. Plugin routes and start/stop/restart require operator auth (loopback-only dev mode locally, trusted reverse proxy + shared secret in production). See [Development](docs/development.md) and [Architecture](docs/architecture.md).
 
 ## Verification
 
@@ -89,4 +73,4 @@ uv run pip-audit --strict --requirement audit-requirements.txt
 uv run python scripts/check_open_source_hygiene.py .
 ```
 
-ReliaForge is licensed under the [MIT License](LICENSE).
+MIT License. See [LICENSE](LICENSE).
