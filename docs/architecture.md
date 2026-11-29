@@ -60,8 +60,68 @@ or in error. Health separately records healthy, degraded, error, or stopped.
 repair anything. Initialization, startup, shutdown, and each event handler have time limits.
 
 Each plugin response includes `available_actions`. The manager calculates it from the current
-instance, state, dependencies, and running dependents. The API authenticates and rechecks every
+instance, state, dependencies, running dependents, and the caller's resolved role. Non-`admin`
+callers receive an empty `available_actions` list, and the API authenticates and rechecks every
 requested action.
+
+## Authentication and RBAC
+
+ReliaForge enforces three ordered management roles: `viewer` < `operator` < `admin`.
+
+- In `development` mode (loopback-only local development and test), management requests resolve to
+  `role="admin"` with empty `groups`.
+- In `proxy` mode, the backend validates the direct socket peer against
+  `RELIAFORGE_PROXY_TRUSTED_NETWORKS`, the identity header (`RELIAFORGE_PROXY_IDENTITY_HEADER`,
+  default `X-ReliaForge-Identity`), and the shared secret (`RELIAFORGE_PROXY_SECRET_HEADER`,
+  default `X-ReliaForge-Proxy-Secret`), then parses groups from `RELIAFORGE_PROXY_GROUPS_HEADER`
+  (default `X-ReliaForge-Groups`).
+- `X-ReliaForge-Groups` accepts a comma-separated list (`ops, sre`) or a JSON string array
+  (`["ops", "sre"]`). Non-string items, invalid JSON arrays, and duplicates are ignored safely.
+- `RELIAFORGE_RBAC_OPERATOR_GROUPS` and `RELIAFORGE_RBAC_ADMIN_GROUPS` map group names to roles. If
+  both settings are empty, authenticated proxy callers retain `admin` access for backward
+  compatibility. Once either setting is non-empty, matching `admin` groups take precedence over
+  `operator` groups, and unmatched callers resolve to `viewer`.
+- `GET /api/v1/me` requires management auth and returns `identity`, `source`, `role`, and `groups`.
+- `POST /api/v1/plugins/{plugin_id}/start`, `/stop`, and `/restart` require `admin` via
+  `require_minimum_role("admin")`. Plugin routes can apply `require_minimum_role(...)` on HTTP or
+  WebSocket endpoints (failing with HTTP `403` or WebSocket `1008`).
+- Public catalog reads (`GET /api/v1/plugins`, `GET /api/v1/plugins/{plugin_id}`) attempt
+  non-failing authentication: unauthenticated requests evaluate as `viewer`, returning
+  `available_actions: []`.
+
+## Frontend UI modes and schema runbook engine
+
+`manifest.json` declares how the console renders a plugin via `frontend.ui_mode`:
+
+- `"none"` (default): backend-only plugin with no console UI bundle or runbook schema.
+- `"esm"`: serves static assets under `<plugin_dir>/ui/dist` behind management auth at
+  `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}`, exposing content-hashed `entry_url` and
+  `style_url` on `FrontendView`.
+- `"schema"`: zero-frontend mode where `reliaforge.runbooks` exposes action schemas and execution
+  routes for the host console to render automatically.
+
+`create_runbook_router(plugin, registry)` isolates per-router state (pending confirmation tokens,
+bounded run history, and bounded per-run log buffers) and fails with HTTP `503` whenever the plugin
+is not `running`:
+
+- `GET /spec`: returns plugin/registry titles, declared actions (each with `risk`, `minimum_role`,
+  `confirm`, and sanitized `parameters_schema` stripping `default` from `SecretStr` fields), and
+  `recent_runs`.
+- `POST /actions/{action_id}/preview`: enforces `action.minimum_role`, validates parameters with the
+  action's Pydantic v2 model, runs any `preview_builder`, and issues a short-lived, single-use
+  `token` bound to both `actor` and `action_id` along with `target`, `risk`, `summary`, `warnings`,
+  and `expires_at`.
+- `POST /actions/{action_id}/execute`: re-checks `action.minimum_role`, consumes the single-use
+  token (rejecting replayed, expired, or action-mismatched tokens with `400` and another
+  operator's token with `403`), runs the async handler within `action_timeout_seconds`, and returns
+  `run_id`, `audit_id`, `status`, `summary`, `logs`, and JSON `result`. Unhandled exceptions and
+  timeouts map safely to `status: "failed"` using only the exception type name.
+- `GET /runs/{run_id}` and `GET /runs/{run_id}/stream`: inspect stored runs or stream live
+  `ctx.log(...)` entries as `text/event-stream` SSE `log` events, periodic `: ping` keepalives, and
+  a terminal `done` event.
+- Optional audit recording: after each run finishes, the engine checks `context.try_get_service`
+  for `"ops_audit.recorder"` and then `"ops.audit"` (`RunbookAuditRecorder`). Missing provider
+  declarations, incompatible services, or recorder errors never fail runbook execution.
 
 ## Events and shutdown
 

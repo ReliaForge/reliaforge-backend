@@ -52,6 +52,7 @@ def test_repository_and_scaffold_readmes_link_both_languages() -> None:
     for english_path, chinese_path in (
         ("README.md", "README_CN.md"),
         ("templates/plugin/README.md", "templates/plugin/README_CN.md"),
+        ("templates/plugin_schema/README.md", "templates/plugin_schema/README_CN.md"),
     ):
         english = _read(english_path)
         chinese = _read(chinese_path)

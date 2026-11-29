@@ -115,9 +115,15 @@ def test_manifest_supports_optional_dependency_and_esm_frontend_metadata() -> No
     assert manifest.frontend.provides_themes == ("homoshell-pc98",)
 
 
+def test_manifest_accepts_schema_frontend_mode() -> None:
+    manifest = _manifest(frontend={"ui_mode": "schema", "category": "Operations"})
+    assert manifest.frontend.ui_mode == "schema"
+    assert manifest.frontend.category == "Operations"
+
+
 def test_manifest_rejects_invalid_frontend_nav_or_computed_urls() -> None:
     with pytest.raises(ValidationError):
-        _manifest(frontend={"ui_mode": "schema"})
+        _manifest(frontend={"ui_mode": "invalid"})
     with pytest.raises(ValidationError):
         _manifest(frontend={"entry_url": "/api/v1/plugins/alpha/ui/entry.js"})
     with pytest.raises(ValidationError):

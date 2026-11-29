@@ -1,4 +1,4 @@
-"""Lifecycle orchestration for the neutral runbook preview plugin."""
+"""Lifecycle orchestration for the bundled runbook preview and actions plugin."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from .settings import RunbookSettings
 
 
 class Plugin(BasePlugin):
-    """Demonstrate dependency, capability, settings, and lifecycle contracts."""
+    """Demonstrate dependency, capability, settings, lifecycle, and runbook contracts."""
 
     settings_class = RunbookSettings
 
@@ -49,12 +49,18 @@ class Plugin(BasePlugin):
             details={"service_running": running},
         )
 
-    async def preview(self, title: str | None = None) -> RunbookPreview:
-        """Delegate preview generation and publish a metadata-only local event."""
+    def require_service(self) -> RunbookService:
+        """Return the running runbook service or raise RunbookUnavailableError."""
 
         if self.service is None:
             raise RunbookUnavailableError("runbook service is unavailable")
-        result = self.service.preview(title)
+        return self.service
+
+    async def preview(self, title: str | None = None) -> RunbookPreview:
+        """Delegate preview generation and publish a metadata-only local event."""
+
+        service = self.require_service()
+        result = service.preview(title)
         if self.context is not None:
             await self.context.publish(
                 "runbook.previewed",

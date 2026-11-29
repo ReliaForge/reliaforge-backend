@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Iterable
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 MINIMUM_PROXY_SECRET_LENGTH = 32
 PROXY_SECRET_PLACEHOLDERS = {
@@ -18,6 +20,42 @@ PROXY_SECRET_PLACEHOLDERS = {
     "replace-me",
     "replace-with-a-random-value",
 }
+
+
+def _dedupe_non_empty_strings(items: Iterable[object]) -> tuple[str, ...]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("RBAC group entries must be strings")
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return tuple(result)
+
+
+def parse_group_values(raw: object) -> tuple[str, ...]:
+    """Parse comma-separated, JSON array, or sequence RBAC group values."""
+
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                parsed: object = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("RBAC group list must be valid JSON") from exc
+            if not isinstance(parsed, list):
+                raise ValueError("RBAC group list must be a JSON array")
+            return _dedupe_non_empty_strings(parsed)
+        return _dedupe_non_empty_strings(stripped.split(","))
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return _dedupe_non_empty_strings(raw)
+    raise ValueError("RBAC group configuration must be a string or sequence of strings")
 
 
 class AppSettings(BaseSettings):
@@ -35,8 +73,11 @@ class AppSettings(BaseSettings):
     auth_mode: Literal["development", "proxy"] = "development"
     proxy_identity_header: str = "X-ReliaForge-Identity"
     proxy_secret_header: str = "X-ReliaForge-Proxy-Secret"
+    proxy_groups_header: str = "X-ReliaForge-Groups"
     proxy_shared_secret: SecretStr | None = Field(default=None, repr=False)
     proxy_trusted_networks: list[str] = Field(default_factory=list)
+    rbac_operator_groups: Annotated[tuple[str, ...], NoDecode] = ()
+    rbac_admin_groups: Annotated[tuple[str, ...], NoDecode] = ()
     cors_origins: list[str] = Field(default_factory=list)
     trusted_origins: list[str] = Field(default_factory=list)
     plugin_paths: str = ""
@@ -48,6 +89,11 @@ class AppSettings(BaseSettings):
     app_startup_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     shutdown_timeout_seconds: float = Field(default=10.0, gt=0, le=300)
     event_handler_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
+
+    @field_validator("rbac_operator_groups", "rbac_admin_groups", mode="before")
+    @classmethod
+    def _validate_rbac_groups(cls, value: object) -> tuple[str, ...]:
+        return parse_group_values(value)
 
     @model_validator(mode="after")
     def validate_auth_boundary(self) -> Self:
@@ -94,10 +140,13 @@ class AppSettings(BaseSettings):
     def _validate_proxy_headers(self) -> None:
         identity_header = self.proxy_identity_header.strip()
         secret_header = self.proxy_secret_header.strip()
-        if not identity_header or not secret_header:
+        groups_header = self.proxy_groups_header.strip()
+        if not identity_header or not secret_header or not groups_header:
             raise ValueError("proxy authentication headers must be non-empty")
         if identity_header.lower() == secret_header.lower():
             raise ValueError("proxy identity and secret headers must differ")
+        if groups_header.lower() in {identity_header.lower(), secret_header.lower()}:
+            raise ValueError("proxy groups header must differ from identity and secret headers")
 
     def _validate_proxy_networks(self) -> None:
         if not self.proxy_trusted_networks:

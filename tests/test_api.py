@@ -13,18 +13,26 @@ def test_probes_status_and_catalog_return_exact_public_shapes(test_settings: App
     with TestClient(app) as client:
         assert client.get("/api/v1/live").json() == {
             "status": "alive",
-            "version": "0.1.0",
+            "version": "0.2.0",
         }
         assert client.get("/api/v1/ready").json() == {
             "status": "ready",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "phase": "ready",
+        }
+        me = client.get("/api/v1/me")
+        assert me.status_code == 200
+        assert me.json() == {
+            "identity": "local-test",
+            "source": "development",
+            "role": "admin",
+            "groups": [],
         }
         platform_status = client.get("/api/v1/status")
         assert platform_status.status_code == 200
         assert platform_status.json() == {
             "status": "healthy",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "plugins": {
                 "total": 2,
                 "running": 2,
@@ -88,7 +96,7 @@ def test_readiness_is_withdrawn_before_lifespan_start(test_settings: AppSettings
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "phase": "starting",
     }
 

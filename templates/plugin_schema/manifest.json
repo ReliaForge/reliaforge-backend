@@ -1,0 +1,24 @@
+{
+  "id": "{{plugin_id}}",
+  "name": "{{plugin_name}}",
+  "version": "0.1.0",
+  "description": "A schema-driven ReliaForge runbook plugin ready for customization.",
+  "api_version": "v1",
+  "entrypoint": "plugin:Plugin",
+  "dependencies": [],
+  "capabilities": [],
+  "frontend": {
+    "category": "Operations",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "{{plugin_name}}",
+        "path": "",
+        "icon": "terminal",
+        "order": 40,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
+}

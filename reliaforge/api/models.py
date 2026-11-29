@@ -6,8 +6,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from reliaforge.auth import ManagementRole
 from reliaforge.plugins.contract import (
     FrontendNavItem,
+    FrontendUiMode,
     PluginAction,
     PluginDependency,
     PluginHealth,
@@ -16,13 +18,24 @@ from reliaforge.plugins.contract import (
 from reliaforge.runtime import RuntimePhase
 
 
+class OperatorIdentityResponse(BaseModel):
+    """Authenticated caller identity and resolved RBAC role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identity: str
+    source: str
+    role: ManagementRole
+    groups: list[str]
+
+
 class FrontendView(BaseModel):
     """Public console representation combining manifest hints and computed asset URLs."""
 
     model_config = ConfigDict(extra="forbid")
 
     category: str | None = None
-    ui_mode: Literal["none", "esm"] = "none"
+    ui_mode: FrontendUiMode = "none"
     nav: list[FrontendNavItem] = Field(default_factory=list)
     provides_themes: list[str] = Field(default_factory=list)
     entry_url: str | None = None

@@ -5,19 +5,27 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Annotated, Protocol
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse
 
 from reliaforge import __version__
 from reliaforge.api.models import (
     LivenessResponse,
+    OperatorIdentityResponse,
     PlatformStatusResponse,
     PluginListResponse,
     PluginView,
     ReadinessResponse,
 )
 from reliaforge.assets import media_type_for_path
-from reliaforge.auth import ManagementAuth, ManagementPrincipal, current_principal
+from reliaforge.auth import (
+    ManagementAuth,
+    ManagementPrincipal,
+    ManagementRole,
+    current_principal,
+    require_minimum_role,
+    try_authenticate_connection,
+)
 from reliaforge.config import AppSettings
 from reliaforge.logging import get_platform_logger
 from reliaforge.plugins.manager import (
@@ -55,7 +63,8 @@ def create_management_router(
     )
     router = APIRouter(prefix="/api/v1", tags=["platform"])
     router.include_router(_create_probe_router(runtime_state))
-    router.include_router(_create_catalog_router(manager))
+    router.include_router(_create_identity_router(management_auth))
+    router.include_router(_create_catalog_router(manager, resolved_settings))
     router.include_router(_create_lifecycle_router(manager, management_auth))
     router.include_router(_create_ui_router(manager, management_auth, resolved_settings))
     return router
@@ -90,7 +99,28 @@ def _create_probe_router(runtime_state: RuntimeState) -> APIRouter:
     return router
 
 
-def _create_catalog_router(manager: PluginManager) -> APIRouter:
+def _create_identity_router(management_auth: ManagementAuth) -> APIRouter:
+    router = APIRouter()
+
+    @router.get(
+        "/me",
+        response_model=OperatorIdentityResponse,
+        dependencies=[Depends(management_auth)],
+    )
+    async def get_me(
+        principal: Annotated[ManagementPrincipal, Depends(current_principal)],
+    ) -> OperatorIdentityResponse:
+        return OperatorIdentityResponse(
+            identity=principal.identity,
+            source=principal.source,
+            role=principal.role,
+            groups=list(principal.groups),
+        )
+
+    return router
+
+
+def _create_catalog_router(manager: PluginManager, settings: AppSettings) -> APIRouter:
     router = APIRouter()
 
     @router.get("/status", response_model=PlatformStatusResponse)
@@ -98,13 +128,17 @@ def _create_catalog_router(manager: PluginManager) -> APIRouter:
         return manager.platform_status()
 
     @router.get("/plugins", response_model=PluginListResponse)
-    async def list_plugins() -> PluginListResponse:
-        return manager.list_views()
+    async def list_plugins(request: Request) -> PluginListResponse:
+        principal = try_authenticate_connection(request, settings)
+        role: ManagementRole = principal.role if principal is not None else "viewer"
+        return manager.list_views(role=role)
 
     @router.get("/plugins/{plugin_id}", response_model=PluginView)
-    async def get_plugin(plugin_id: str) -> PluginView:
+    async def get_plugin(plugin_id: str, request: Request) -> PluginView:
+        principal = try_authenticate_connection(request, settings)
+        role: ManagementRole = principal.role if principal is not None else "viewer"
         try:
-            return manager.get_view(plugin_id)
+            return manager.get_view(plugin_id, role=role)
         except PluginNotFoundError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -116,11 +150,12 @@ def _create_lifecycle_router(
     management_auth: ManagementAuth,
 ) -> APIRouter:
     router = APIRouter()
+    admin_dependencies = [Depends(management_auth), Depends(require_minimum_role("admin"))]
 
     @router.post(
         "/plugins/{plugin_id}/start",
         response_model=PluginView,
-        dependencies=[Depends(management_auth)],
+        dependencies=admin_dependencies,
     )
     async def start_plugin(
         plugin_id: str,
@@ -131,7 +166,7 @@ def _create_lifecycle_router(
     @router.post(
         "/plugins/{plugin_id}/stop",
         response_model=PluginView,
-        dependencies=[Depends(management_auth)],
+        dependencies=admin_dependencies,
     )
     async def stop_plugin(
         plugin_id: str,
@@ -142,7 +177,7 @@ def _create_lifecycle_router(
     @router.post(
         "/plugins/{plugin_id}/restart",
         response_model=PluginView,
-        dependencies=[Depends(management_auth)],
+        dependencies=admin_dependencies,
     )
     async def restart_plugin(
         plugin_id: str,

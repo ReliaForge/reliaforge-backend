@@ -185,17 +185,36 @@ The manifest describes what the platform should load. The supported fields are:
 
 - `id`, `name`, `version`, `description`, and `api_version`;
 - `entrypoint` in `module:Class` form, relative to the plugin directory;
-- `dependencies`, with a plugin `id` and accepted SemVer `version` range;
+- `dependencies`, with a plugin `id`, accepted SemVer `version` range, and optional `"optional": true`;
 - `capabilities`, unique dotted names for Python services shared with other plugins;
-- optional `frontend.category`, used to group plugins in the console.
+- optional `frontend` metadata:
+  - `category`: console group label;
+  - `ui_mode`: `"none"` (default), `"esm"` (serves `<plugin_dir>/ui/dist` bundles at `/api/v1/plugins/{plugin_id}/ui/{asset_path}`), or `"schema"` (auto-rendered from `reliaforge.runbooks` `/spec`);
+  - `nav`: navigation items (`label`, optional `label_zh`, `path`, `icon`, `order`, `section`: `"workspace" | "operations" | "platform"`);
+  - `provides_themes`: list of theme IDs registered by an `"esm"` plugin.
 
-Plugin IDs use lowercase snake case. Set `api_version` to `"v1"`. A dependency looks like this:
+`entry_url` and `style_url` are computed at runtime on `FrontendView` and must not appear in `manifest.json`.
+Plugin IDs use lowercase snake case. Set `api_version` to `"v1"`. Example dependency and frontend declarations:
 
 ```json
 {
   "dependencies": [
-    { "id": "metrics_provider", "version": "^1.2.0" }
-  ]
+    { "id": "metrics_provider", "version": "^1.2.0", "optional": true }
+  ],
+  "frontend": {
+    "category": "Operations",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "Ops Runbook",
+        "path": "",
+        "icon": "terminal",
+        "order": 40,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
 }
 ```
 
@@ -295,8 +314,173 @@ reads settings again for the loaded plugin. Use `SecretStr` for secrets and inje
 the process environment or deployment secret storage. Never put secrets in defaults, logs, schemas,
 or error messages.
 
-Plugin routes and lifecycle operations require management authentication. Catalog and status reads
-remain public. The backend includes `available_actions` in each plugin response; clients display
-this list, while the backend authenticates and checks every action request.
+Plugin routes and lifecycle operations require management authentication; `/start`, `/stop`, and `/restart` require the `admin` role. Catalog and status reads remain public. The backend filters `available_actions` in each plugin response to the caller's role; clients display this list, while the backend authenticates and checks every action request.
 
-The bundled `demo` and `runbook` plugins show a provider and consumer using a typed shared service.
+The bundled `demo` and `runbook` plugins show a provider and consumer using a typed shared service. `runbook` also registers `ui_mode: "schema"` actions at `/api/v1/plugins/runbook/spec`.
+
+## Schema-driven Python runbooks
+
+To build an operational tool without writing frontend code, scaffold a `schema` plugin:
+
+```bash
+reliaforge-scaffold ops_runbook --ui-mode schema --destination ./local-plugins
+```
+
+The generated `local-plugins/ops_runbook/` directory contains `manifest.json` (`"ui_mode": "schema"`), `actions.py`, `plugin.py`, `settings.py`, and `tests/test_plugin.py`.
+
+Define typed parameters with Pydantic v2 and register async handlers on `RunbookRegistry` inside `actions.py`:
+
+```python
+"""Schema-driven runbook actions for ops_runbook."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from reliaforge.runbooks import RunbookContext, RunbookPreviewDetails, RunbookRegistry
+
+
+class CachePurgeParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: Literal["edge-api", "static-assets"] = Field(
+        description="Logical cache namespace to purge.",
+    )
+    dry_run: bool = Field(default=True, description="Preview without evicting keys.")
+
+
+def _preview_cache_purge(params: CachePurgeParams) -> RunbookPreviewDetails:
+    warnings = [] if params.dry_run else [f"Cached entries in {params.namespace} will be evicted."]
+    return RunbookPreviewDetails(
+        target=params.namespace,
+        summary=f"Purge cache namespace {params.namespace} (dry_run={params.dry_run})",
+        warnings=warnings,
+    )
+
+
+def create_registry() -> RunbookRegistry:
+    registry = RunbookRegistry(
+        title="Ops Runbook",
+        description="Schema-driven operational actions.",
+    )
+
+    @registry.action(
+        "cache.purge",
+        "Purge Cache",
+        description="Simulate purging a logical cache namespace.",
+        risk="reversible",
+        minimum_role="operator",
+        confirm=True,
+        preview_builder=_preview_cache_purge,
+    )
+    async def purge_cache(
+        params: CachePurgeParams,
+        ctx: RunbookContext,
+    ) -> dict[str, object]:
+        ctx.log(f"Checking namespace {params.namespace} (dry_run={params.dry_run})")
+        evicted = 0 if params.dry_run else 120
+        ctx.log(f"Completed purge with {evicted} evicted keys")
+        return {
+            "namespace": params.namespace,
+            "dry_run": params.dry_run,
+            "evicted_keys": evicted,
+            "summary": f"Evicted {evicted} keys in {params.namespace}",
+        }
+
+    return registry
+```
+
+Mount the registry router inside `plugin.py` using `create_runbook_router`:
+
+```python
+"""Plugin entry point mounting the runbook router."""
+
+from __future__ import annotations
+
+from reliaforge.plugins.contract import BasePlugin, HealthStatus, PluginHealth, PluginManifest
+from reliaforge.runbooks import create_runbook_router
+
+from .actions import create_registry
+
+
+class Plugin(BasePlugin):
+    def __init__(self, manifest: PluginManifest) -> None:
+        super().__init__(manifest)
+        self._running = False
+        self.registry = create_registry()
+        self.router = create_runbook_router(self, self.registry)
+
+    async def _on_initialize(self) -> None:
+        return None
+
+    async def _on_start(self) -> None:
+        self._running = True
+
+    async def _on_stop(self) -> None:
+        self._running = False
+
+    def _on_health_check(self) -> PluginHealth:
+        return PluginHealth(
+            status=HealthStatus.HEALTHY if self._running else HealthStatus.DEGRADED,
+            details={"running": self._running},
+        )
+```
+
+Start the backend with `RELIAFORGE_PLUGIN_PATHS=./local-plugins reliaforge`, then inspect the schema, preview an action to obtain a single-use token, execute it, and stream live or replayed SSE logs:
+
+```bash
+curl --fail http://127.0.0.1:8000/api/v1/plugins/ops_runbook/spec
+curl -X POST http://127.0.0.1:8000/api/v1/plugins/ops_runbook/actions/cache.purge/preview \
+  -H "Content-Type: application/json" \
+  -d '{"params":{"namespace":"edge-api","dry_run":false}}'
+curl -X POST http://127.0.0.1:8000/api/v1/plugins/ops_runbook/actions/cache.purge/execute \
+  -H "Content-Type: application/json" \
+  -d '{"token":"example-preview-token"}'
+curl -N http://127.0.0.1:8000/api/v1/plugins/ops_runbook/runs/<run_id>/stream
+```
+
+Expected preview response:
+
+```json
+{
+  "token": "example-preview-token",
+  "action_id": "cache.purge",
+  "target": "edge-api",
+  "risk": "reversible",
+  "summary": "Purge cache namespace edge-api (dry_run=False)",
+  "warnings": ["Cached entries in edge-api will be evicted."],
+  "expires_at": "2026-11-29T00:02:00Z"
+}
+```
+
+Expected execute response:
+
+```json
+{
+  "run_id": "a1b2c3d4e5f6a1b2c3d4e5f6",
+  "audit_id": null,
+  "action_id": "cache.purge",
+  "status": "succeeded",
+  "summary": "Evicted 120 keys in edge-api",
+  "logs": [
+    {"timestamp": "2026-11-29T00:00:01Z", "level": "INFO", "message": "Checking namespace edge-api (dry_run=False)"},
+    {"timestamp": "2026-11-29T00:00:01Z", "level": "INFO", "message": "Completed purge with 120 evicted keys"}
+  ],
+  "result": {
+    "namespace": "edge-api",
+    "dry_run": false,
+    "evicted_keys": 120,
+    "summary": "Evicted 120 keys in edge-api"
+  }
+}
+```
+
+Rules and failure responses:
+
+- `minimum_role` enforces `"viewer"`, `"operator"` (default), or `"admin"` on both preview and execute, returning `403` when insufficient.
+- Invalid `params` return `422`; `SecretStr` defaults are stripped from `/spec` `parameters_schema`.
+- Expired, replayed, unknown, or action-mismatched tokens return `400`; tokens created by another operator return `403`.
+- Stopped plugins return `503` across `/spec`, `/preview`, `/execute`, `/runs/{run_id}`, and `/runs/{run_id}/stream`.
+- Declare an optional `ops_audit` dependency in `manifest.json` if you want completed runs to record to an `ops_audit.recorder` or `ops.audit` service automatically.

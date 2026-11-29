@@ -2,7 +2,7 @@
   "id": "runbook",
   "name": "Runbook Preview",
   "version": "1.0.0",
-  "description": "Builds deterministic, read-only runbook previews from typed plugin capabilities.",
+  "description": "Builds deterministic, read-only runbook previews and schema-driven operations from typed plugin capabilities.",
   "api_version": "v1",
   "entrypoint": "plugin:Plugin",
   "dependencies": [
@@ -13,6 +13,18 @@
   ],
   "capabilities": ["runbook.preview"],
   "frontend": {
-    "category": "Examples"
+    "category": "Examples",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "Runbooks",
+        "label_zh": "运维手册",
+        "path": "",
+        "icon": "terminal",
+        "order": 30,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
   }
 }

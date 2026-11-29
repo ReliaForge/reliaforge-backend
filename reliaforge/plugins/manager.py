@@ -22,6 +22,7 @@ from reliaforge.api.models import (
     PluginView,
 )
 from reliaforge.assets import resolve_safe_file
+from reliaforge.auth import ManagementRole
 from reliaforge.events import EventBus, PluginEvent
 from reliaforge.logging import get_platform_logger
 from reliaforge.plugins.context import PluginContext
@@ -412,14 +413,14 @@ class PluginManager:
             return PluginState.ERROR.value
         return record.instance.state.value
 
-    def list_views(self) -> PluginListResponse:
+    def list_views(self, *, role: ManagementRole = "admin") -> PluginListResponse:
         """Return a deterministic catalog, including isolated failure records."""
 
         return PluginListResponse(
-            plugins=[self.get_view(plugin_id) for plugin_id in sorted(self._records)]
+            plugins=[self.get_view(plugin_id, role=role) for plugin_id in sorted(self._records)]
         )
 
-    def get_view(self, plugin_id: str) -> PluginView:
+    def get_view(self, plugin_id: str, *, role: ManagementRole = "admin") -> PluginView:
         """Build one stable API representation from its record and health snapshot."""
 
         record = self._get_record(plugin_id)
@@ -442,7 +443,7 @@ class PluginManager:
             description=manifest.description,
             api_version=manifest.api_version,
             state=state,
-            available_actions=list(self._available_actions(plugin_id, record)),
+            available_actions=list(self._available_actions(plugin_id, record, role=role)),
             dependencies=list(manifest.dependencies),
             capabilities=list(manifest.capabilities),
             settings_schema=settings_schema,
@@ -679,7 +680,11 @@ class PluginManager:
         self,
         plugin_id: str,
         record: PluginRecord,
+        *,
+        role: ManagementRole = "admin",
     ) -> tuple[PluginAction, ...]:
+        if role != "admin":
+            return ()
         plugin = record.instance
         if (
             plugin is None

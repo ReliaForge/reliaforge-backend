@@ -53,8 +53,61 @@ Python 代码。应用 `enabled_plugins` 或 `disabled_plugins` 过滤后，管�
 `/live`、`/ready` 和 `/status` 返回内存状态，不会联系外部系统，也不会执行修复。初始化、
 启动、停止和每个事件处理器都有时间限制。
 
-每个插件响应都包含 `available_actions`。管理器根据当前实例、状态、依赖和运行中的依赖方计算
-该列表。API 会认证并重新检查每项操作请求。
+每个插件响应都包含 `available_actions`。管理器根据当前实例、状态、依赖、运行中的依赖方以及
+调用方解析后的角色计算该列表。非 `admin` 调用方会收到空的 `available_actions` 列表，且 API
+会认证并重新检查每项操作请求。
+
+## 认证与 RBAC
+
+ReliaForge 强制执行三层有序管理角色：`viewer` < `operator` < `admin`。
+
+- 在 `development` 模式（仅限本地回环的开发与测试）下，管理请求固定解析为 `role="admin"`，
+  `groups` 为空列表。
+- 在 `proxy` 模式下，后端先校验直连对端地址是否在 `RELIAFORGE_PROXY_TRUSTED_NETWORKS` 中，
+  并校验身份头（`RELIAFORGE_PROXY_IDENTITY_HEADER`，默认 `X-ReliaForge-Identity`）与共享密钥
+  （`RELIAFORGE_PROXY_SECRET_HEADER`，默认 `X-ReliaForge-Proxy-Secret`），再从
+  `RELIAFORGE_PROXY_GROUPS_HEADER`（默认 `X-ReliaForge-Groups`）解析用户组。
+- `X-ReliaForge-Groups` 支持逗号分隔字符串（`ops, sre`）或 JSON 字符串数组
+  （`["ops", "sre"]`）。非字符串项、无效 JSON 数组和重复项会被安全忽略。
+- `RELIAFORGE_RBAC_OPERATOR_GROUPS` 与 `RELIAFORGE_RBAC_ADMIN_GROUPS` 将组名映射到角色。当两者
+  都为空时，已认证的代理调用方仍默认为 `admin` 以保持向后兼容；配置了其中任一项后，命中
+  `admin` 组优先于 `operator` 组，未命中任何配置组的调用方解析为 `viewer`。
+- `GET /api/v1/me` 需要管理认证，返回 `identity`、`source`、`role` 和 `groups`。
+- `POST /api/v1/plugins/{plugin_id}/start`、`/stop` 和 `/restart` 通过
+  `require_minimum_role("admin")` 限制仅 `admin` 可调用。插件路由也可在 HTTP 或 WebSocket 接口上
+  使用 `require_minimum_role(...)`（权限不足时返回 HTTP `403` 或 WebSocket `1008`）。
+- 公开插件目录读取（`GET /api/v1/plugins`、`GET /api/v1/plugins/{plugin_id}`）会尝试非阻断
+  认证：未认证请求按 `viewer` 计算，返回 `available_actions: []`。
+
+## 前端 UI 模式与 Schema 运维手册引擎
+
+`manifest.json` 通过 `frontend.ui_mode` 声明控制台如何呈现插件：
+
+- `"none"`（默认）：纯后端插件，无控制台 UI 资源或运维手册 Schema。
+- `"esm"`：在管理认证保护下通过 `GET /api/v1/plugins/{plugin_id}/ui/{asset_path}` 提供
+  `<plugin_dir>/ui/dist` 中的静态资源，并在 `FrontendView` 中暴露带内容摘要哈希的
+  `entry_url` 和 `style_url`。
+- `"schema"`：零前端模式，由 `reliaforge.runbooks` 暴露操作 Schema 与执行路由，供宿主控制台
+  自动渲染表单与日志流。
+
+`create_runbook_router(plugin, registry)` 为每个路由实例维护隔离的进程内状态（待确认令牌、
+有界运行历史和单次运行的有界日志缓冲），且在插件非 `running` 状态时返回 HTTP `503`：
+
+- `GET /spec`：返回插件与注册表标题、已声明操作（含 `risk`、`minimum_role`、`confirm` 及
+  脱敏后的 `parameters_schema`，会移除 `SecretStr` 字段的 `default`）以及 `recent_runs`。
+- `POST /actions/{action_id}/preview`：校验 `action.minimum_role`，使用操作的 Pydantic v2
+  模型校验参数，调用可选的 `preview_builder`，签发绑定 `actor` 与 `action_id` 的短期一次性
+  `token`，并返回 `target`、`risk`、`summary`、`warnings` 和 `expires_at`。
+- `POST /actions/{action_id}/execute`：再次校验 `action.minimum_role`，消费一次性令牌（重放、
+  过期或操作不匹配返回 `400`，他人令牌返回 `403`），在 `action_timeout_seconds` 超时限制内
+  运行异步处理器，并返回 `run_id`、`audit_id`、`status`、`summary`、`logs` 与 JSON `result`。
+  未捕获异常和超时会安全映射为 `status: "failed"`，仅暴露异常类型名。
+- `GET /runs/{run_id}` 与 `GET /runs/{run_id}/stream`：查看已记录的运行详情，或以
+  `text/event-stream` SSE 形式流式推送 `ctx.log(...)` 日志事件、`: ping` 保活注释和结束时的
+  `done` 事件。
+- 可选审计集成：每次运行结束后，引擎会通过 `context.try_get_service` 依次查找
+  `"ops_audit.recorder"` 和 `"ops.audit"`（`RunbookAuditRecorder`）。未声明依赖、服务不兼容或
+  审计写入失败都会被安全隔离，不会影响运维手册执行本身。
 
 ## 事件与关闭
 

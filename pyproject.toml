@@ -51,6 +51,7 @@ path = "reliaforge/__init__.py"
 
 [tool.hatch.build.targets.wheel.force-include]
 "templates/plugin" = "reliaforge/plugin_template"
+"templates/plugin_schema" = "reliaforge/plugin_schema_template"
 
 
 [tool.pytest.ini_options]

@@ -60,13 +60,16 @@ class FrontendNavItem(BaseModel):
     section: Literal["workspace", "operations", "platform"] = "workspace"
 
 
+FrontendUiMode = Literal["none", "esm", "schema"]
+
+
 class FrontendMetadata(BaseModel):
     """Optional hints consumed by a neutral management UI."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     category: str | None = None
-    ui_mode: Literal["none", "esm"] = "none"
+    ui_mode: FrontendUiMode = "none"
     nav: tuple[FrontendNavItem, ...] = ()
     provides_themes: tuple[str, ...] = ()
 

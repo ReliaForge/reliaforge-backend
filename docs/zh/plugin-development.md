@@ -180,17 +180,36 @@ Manifest 说明平台应该加载什么。支持的字段包括：
 
 - `id`、`name`、`version`、`description` 和 `api_version`；
 - `entrypoint`，使用相对于插件目录的 `module:Class` 形式；
-- `dependencies`，包含插件 `id` 和可接受的 SemVer `version` 范围；
+- `dependencies`，包含插件 `id`、可接受的 SemVer `version` 范围以及可选的 `"optional": true`；
 - `capabilities`，提供给其他插件调用的共享 Python 服务名称，使用唯一的点分名称；
-- 可选的 `frontend.category`，用于在控制台中对插件分组。
+- 可选的 `frontend` 元数据：
+  - `category`：控制台分组名称；
+  - `ui_mode`：`"none"`（默认）、`"esm"`（通过 `/api/v1/plugins/{plugin_id}/ui/{asset_path}` 托管 `<plugin_dir>/ui/dist` 前端包）或 `"schema"`（由 `reliaforge.runbooks` `/spec` 自动渲染界面）；
+  - `nav`：控制台导航项列表（`label`、可选 `label_zh`、`path`、`icon`、`order`、`section`：`"workspace" | "operations" | "platform"`）；
+  - `provides_themes`：`"esm"` 插件声明提供的主题 ID 列表。
 
-插件 ID 使用小写蛇形命名。`api_version` 设为 `"v1"`。依赖示例如下：
+`entry_url` 和 `style_url` 由后端在 `FrontendView` 上动态计算，不能写入 `manifest.json`。
+插件 ID 使用小写蛇形命名。`api_version` 设为 `"v1"`。依赖与前端元数据示例如下：
 
 ```json
 {
   "dependencies": [
-    { "id": "metrics_provider", "version": "^1.2.0" }
-  ]
+    { "id": "metrics_provider", "version": "^1.2.0", "optional": true }
+  ],
+  "frontend": {
+    "category": "Operations",
+    "ui_mode": "schema",
+    "nav": [
+      {
+        "label": "Ops Runbook",
+        "path": "",
+        "icon": "terminal",
+        "order": 40,
+        "section": "operations"
+      }
+    ],
+    "provides_themes": []
+  }
 }
 ```
 
@@ -281,7 +300,173 @@ class Plugin(BasePlugin):
 配置。密钥请使用 `SecretStr`，并通过进程环境或部署密钥存储注入。不要把密钥写入默认值、
 日志、Schema 或错误信息。
 
-插件路由和启停操作需要管理认证，插件列表和状态读取保持公开。后端会在每个插件响应中返回
-`available_actions`；客户端展示该列表，后端仍会认证和检查每项操作请求。
+插件路由和启停操作需要管理认证，其中 `/start`、`/stop` 和 `/restart` 需要 `admin` 角色；插件列表和状态读取保持公开。后端会在每个插件响应中按调用方角色过滤 `available_actions`；客户端展示该列表，后端仍会认证和检查每项操作请求。
 
-内置的 `demo` 和 `runbook` 插件展示了提供者与消费者如何使用带类型的共享服务。
+内置的 `demo` 和 `runbook` 插件展示了提供者与消费者如何使用带类型的共享服务。`runbook` 插件还在 `/api/v1/plugins/runbook/spec` 注册了 `ui_mode: "schema"` 运维操作。
+
+## Schema 驱动的 Python 运维手册
+
+无需编写前端代码，使用 `schema` 模板即可生成基于类型化 Schema 的运维工具插件：
+
+```bash
+reliaforge-scaffold ops_runbook --ui-mode schema --destination ./local-plugins
+```
+
+生成的 `local-plugins/ops_runbook/` 目录包含 `manifest.json`（`"ui_mode": "schema"`）、`actions.py`、`plugin.py`、`settings.py` 和 `tests/test_plugin.py`。
+
+在 `actions.py` 中使用 Pydantic v2 定义参数模型，并通过 `RunbookRegistry` 注册异步处理函数：
+
+```python
+"""Schema-driven runbook actions for ops_runbook."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from reliaforge.runbooks import RunbookContext, RunbookPreviewDetails, RunbookRegistry
+
+
+class CachePurgeParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: Literal["edge-api", "static-assets"] = Field(
+        description="Logical cache namespace to purge.",
+    )
+    dry_run: bool = Field(default=True, description="Preview without evicting keys.")
+
+
+def _preview_cache_purge(params: CachePurgeParams) -> RunbookPreviewDetails:
+    warnings = [] if params.dry_run else [f"Cached entries in {params.namespace} will be evicted."]
+    return RunbookPreviewDetails(
+        target=params.namespace,
+        summary=f"Purge cache namespace {params.namespace} (dry_run={params.dry_run})",
+        warnings=warnings,
+    )
+
+
+def create_registry() -> RunbookRegistry:
+    registry = RunbookRegistry(
+        title="Ops Runbook",
+        description="Schema-driven operational actions.",
+    )
+
+    @registry.action(
+        "cache.purge",
+        "Purge Cache",
+        description="Simulate purging a logical cache namespace.",
+        risk="reversible",
+        minimum_role="operator",
+        confirm=True,
+        preview_builder=_preview_cache_purge,
+    )
+    async def purge_cache(
+        params: CachePurgeParams,
+        ctx: RunbookContext,
+    ) -> dict[str, object]:
+        ctx.log(f"Checking namespace {params.namespace} (dry_run={params.dry_run})")
+        evicted = 0 if params.dry_run else 120
+        ctx.log(f"Completed purge with {evicted} evicted keys")
+        return {
+            "namespace": params.namespace,
+            "dry_run": params.dry_run,
+            "evicted_keys": evicted,
+            "summary": f"Evicted {evicted} keys in {params.namespace}",
+        }
+
+    return registry
+```
+
+在 `plugin.py` 中使用 `create_runbook_router` 挂载注册表路由：
+
+```python
+"""Plugin entry point mounting the runbook router."""
+
+from __future__ import annotations
+
+from reliaforge.plugins.contract import BasePlugin, HealthStatus, PluginHealth, PluginManifest
+from reliaforge.runbooks import create_runbook_router
+
+from .actions import create_registry
+
+
+class Plugin(BasePlugin):
+    def __init__(self, manifest: PluginManifest) -> None:
+        super().__init__(manifest)
+        self._running = False
+        self.registry = create_registry()
+        self.router = create_runbook_router(self, self.registry)
+
+    async def _on_initialize(self) -> None:
+        return None
+
+    async def _on_start(self) -> None:
+        self._running = True
+
+    async def _on_stop(self) -> None:
+        self._running = False
+
+    def _on_health_check(self) -> PluginHealth:
+        return PluginHealth(
+            status=HealthStatus.HEALTHY if self._running else HealthStatus.DEGRADED,
+            details={"running": self._running},
+        )
+```
+
+使用 `RELIAFORGE_PLUGIN_PATHS=./local-plugins reliaforge` 启动后端后，依次查看 Schema、生成一次性预览令牌、执行操作，并订阅实时或回放的 SSE 日志流：
+
+```bash
+curl --fail http://127.0.0.1:8000/api/v1/plugins/ops_runbook/spec
+curl -X POST http://127.0.0.1:8000/api/v1/plugins/ops_runbook/actions/cache.purge/preview \
+  -H "Content-Type: application/json" \
+  -d '{"params":{"namespace":"edge-api","dry_run":false}}'
+curl -X POST http://127.0.0.1:8000/api/v1/plugins/ops_runbook/actions/cache.purge/execute \
+  -H "Content-Type: application/json" \
+  -d '{"token":"example-preview-token"}'
+curl -N http://127.0.0.1:8000/api/v1/plugins/ops_runbook/runs/<run_id>/stream
+```
+
+预期预览返回：
+
+```json
+{
+  "token": "example-preview-token",
+  "action_id": "cache.purge",
+  "target": "edge-api",
+  "risk": "reversible",
+  "summary": "Purge cache namespace edge-api (dry_run=False)",
+  "warnings": ["Cached entries in edge-api will be evicted."],
+  "expires_at": "2026-11-29T00:02:00Z"
+}
+```
+
+预期执行返回：
+
+```json
+{
+  "run_id": "a1b2c3d4e5f6a1b2c3d4e5f6",
+  "audit_id": null,
+  "action_id": "cache.purge",
+  "status": "succeeded",
+  "summary": "Evicted 120 keys in edge-api",
+  "logs": [
+    {"timestamp": "2026-11-29T00:00:01Z", "level": "INFO", "message": "Checking namespace edge-api (dry_run=False)"},
+    {"timestamp": "2026-11-29T00:00:01Z", "level": "INFO", "message": "Completed purge with 120 evicted keys"}
+  ],
+  "result": {
+    "namespace": "edge-api",
+    "dry_run": false,
+    "evicted_keys": 120,
+    "summary": "Evicted 120 keys in edge-api"
+  }
+}
+```
+
+规则与失败返回：
+
+- `minimum_role` 在预览与执行阶段均会校验 `"viewer"`、`"operator"`（默认）或 `"admin"`，权限不足时返回 `403`。
+- 非法 `params` 返回 `422`；`/spec` 中的 `parameters_schema` 会自动剥离 `SecretStr` 字段的 `default`。
+- 过期、重复使用、未知或操作不匹配的确认令牌返回 `400`；属于其他操作者的令牌返回 `403`。
+- 插件停止后，`/spec`、`/preview`、`/execute`、`/runs/{run_id}` 和 `/runs/{run_id}/stream` 均返回 `503`。
+- 若需在每次运行完成后自动写入审计记录，可在 `manifest.json` 中声明可选的 `ops_audit` 依赖，引擎会自动查找 `ops_audit.recorder` 或 `ops.audit` 服务。
