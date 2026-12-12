@@ -2,6 +2,11 @@
 
 All notable changes to ReliaForge Backend are documented here.
 
+## 0.2.1 - 2026-12-13
+
+- Update the development dependency `filelock` to 4.3.0 for `pip-audit`.
+- Check the liveness, readiness and status versions against the package version. The API response formats are unchanged.
+
 ## 0.2.0 - 2026-11-29
 
 - Add header-driven 3-tier proxy RBAC (`viewer` / `operator` / `admin` via `RELIAFORGE_PROXY_GROUPS_HEADER`, `RELIAFORGE_RBAC_OPERATOR_GROUPS`, and `RELIAFORGE_RBAC_ADMIN_GROUPS`), authenticated `GET /api/v1/me`, `require_minimum_role`, admin-gated `/start|/stop|/restart` lifecycle routes, and role-filtered `available_actions`.

@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from reliaforge import __version__
 from reliaforge.app import create_app
 from reliaforge.config import AppSettings
 
@@ -13,11 +14,11 @@ def test_probes_status_and_catalog_return_exact_public_shapes(test_settings: App
     with TestClient(app) as client:
         assert client.get("/api/v1/live").json() == {
             "status": "alive",
-            "version": "0.2.0",
+            "version": __version__,
         }
         assert client.get("/api/v1/ready").json() == {
             "status": "ready",
-            "version": "0.2.0",
+            "version": __version__,
             "phase": "ready",
         }
         me = client.get("/api/v1/me")
@@ -32,7 +33,7 @@ def test_probes_status_and_catalog_return_exact_public_shapes(test_settings: App
         assert platform_status.status_code == 200
         assert platform_status.json() == {
             "status": "healthy",
-            "version": "0.2.0",
+            "version": __version__,
             "plugins": {
                 "total": 2,
                 "running": 2,
@@ -96,7 +97,7 @@ def test_readiness_is_withdrawn_before_lifespan_start(test_settings: AppSettings
     assert response.status_code == 503
     assert response.json() == {
         "status": "not_ready",
-        "version": "0.2.0",
+        "version": __version__,
         "phase": "starting",
     }
 
